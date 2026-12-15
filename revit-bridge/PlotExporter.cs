@@ -1,0 +1,1208 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using Autodesk.Revit.DB;
+
+namespace Bimplot.RevitBridge
+{
+    /// <summary>
+    /// Complete Read-Only batch exporter for bimplot ({arch++}):
+    /// - PDF: Auto paper size from TitleBlock (incl. GOST multi-sheet formats) OR Manual (A0-A4 + orientation),
+    ///   Zoom (100% / Fit), Placement (Center / Offset), Vector/Raster, Color/Grayscale/BW, DPI, Hide* flags, Combine & CombineBy.
+    /// - DWG: Predefined DWG Setup, AutoCAD 2007-2018, Shared/Internal coords, MergedViews, silent .pcp cleanup.
+    /// - IFC: Full Revit IFC Exporter options (IFC4 RV / DTV / 2x3, LOD, SitePlacement, 3D View, Phase, SpaceBoundaries,
+    ///   UserDefinedPsets .txt, ParameterMapping .txt, ClassMapping .txt, 3D Rooms, 2D Grids, Common Psets, IfcSite, IFC GUID).
+    /// - Images: PNG / JPG / TIFF (width px, DPI).
+    /// - Schedules: Full structured table extraction (Header, Body, Summary) for Rust XLSX / CSV / TXT / MD writers.
+    /// </summary>
+    internal static class PlotExporter
+    {
+        private sealed class CandidateItem
+        {
+            public Document SourceDoc { get; set; }
+            public string LinkName { get; set; }
+            public View View { get; set; }
+            public ViewSheet Sheet => View as ViewSheet;
+            public ViewSchedule Schedule => View as ViewSchedule;
+            public double WidthMm { get; set; }
+            public double HeightMm { get; set; }
+            public string PaperLabel { get; set; }
+            public string Orientation { get; set; }
+            public FamilyInstance TitleBlock { get; set; }
+        }
+
+        private static readonly Regex TokenRx = new Regex(@"\{([^{}]+)\}", RegexOptions.Compiled);
+        private static readonly Regex NatChunkRx = new Regex(@"(\d+|\D+)", RegexOptions.Compiled);
+
+        private static readonly Dictionary<char, string> TranslitMap = new Dictionary<char, string>
+        {
+            ['А'] = "A", ['Б'] = "B", ['В'] = "V", ['Г'] = "G", ['Д'] = "D", ['Е'] = "E", ['Ё'] = "Yo",
+            ['Ж'] = "Zh", ['З'] = "Z", ['И'] = "I", ['Й'] = "Y", ['К'] = "K", ['Л'] = "L", ['М'] = "M",
+            ['Н'] = "N", ['О'] = "O", ['П'] = "P", ['Р'] = "R", ['С'] = "S", ['Т'] = "T", ['У'] = "U",
+            ['Ф'] = "F", ['Х'] = "Kh", ['Ц'] = "Ts", ['Ч'] = "Ch", ['Ш'] = "Sh", ['Щ'] = "Shch",
+            ['Ъ'] = "", ['Ы'] = "Y", ['Ь'] = "", ['Э'] = "E", ['Ю'] = "Yu", ['Я'] = "Ya",
+            ['а'] = "a", ['б'] = "b", ['в'] = "v", ['г'] = "g", ['д'] = "d", ['е'] = "e", ['ё'] = "yo",
+            ['ж'] = "zh", ['з'] = "z", ['и'] = "i", ['й'] = "y", ['к'] = "k", ['л'] = "l", ['м'] = "m",
+            ['н'] = "n", ['о'] = "o", ['п'] = "p", ['р'] = "r", ['с'] = "s", ['т'] = "t", ['у'] = "u",
+            ['ф'] = "f", ['х'] = "kh", ['ц'] = "ts", ['ч'] = "ch", ['ш'] = "sh", ['щ'] = "shch",
+            ['ъ'] = "", ['ы'] = "y", ['ь'] = "", ['э'] = "e", ['ю'] = "yu", ['я'] = "ya"
+        };
+
+        public static Dictionary<string, object> BuildCatalog(Document doc, Dictionary<string, object> paramObj)
+        {
+            if (doc == null)
+                throw new InvalidOperationException("No active Revit document is open.");
+
+            int limit = JsonCodec.GetInt(paramObj, "limit", 500);
+            bool includeLinks = JsonCodec.GetBool(paramObj, "include_links", false);
+
+            var projInfo = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (doc.ProjectInformation != null)
+            {
+                var pi = doc.ProjectInformation;
+                projInfo["project_number"] = pi.Number ?? string.Empty;
+                projInfo["project_name"] = pi.Name ?? string.Empty;
+                projInfo["building_name"] = pi.BuildingName ?? string.Empty;
+                projInfo["client_name"] = pi.ClientName ?? string.Empty;
+                projInfo["issue_date"] = pi.IssueDate ?? string.Empty;
+                projInfo["status"] = pi.Status ?? string.Empty;
+            }
+
+            var viewSets = new List<object>();
+            foreach (ViewSheetSet vss in new FilteredElementCollector(doc).OfClass(typeof(ViewSheetSet)))
+            {
+                viewSets.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["id"] = vss.Id.Value,
+                    ["name"] = vss.Name ?? string.Empty,
+                    ["count"] = vss.Views != null ? vss.Views.Size : 0
+                });
+            }
+
+            var dwgSetups = new List<string>();
+            foreach (ExportDWGSettings s in new FilteredElementCollector(doc).OfClass(typeof(ExportDWGSettings)))
+                if (!string.IsNullOrEmpty(s.Name)) dwgSetups.Add(s.Name);
+            dwgSetups.Sort(StringComparer.OrdinalIgnoreCase);
+
+            var phases = new List<string>();
+            foreach (Phase ph in doc.Phases)
+            {
+                if (!string.IsNullOrEmpty(ph.Name))
+                    phases.Add(ph.Name);
+            }
+
+            var sheets = new List<object>();
+            var views = new List<object>();
+            var views3d = new List<string>();
+            var schedules = new List<object>();
+
+            CollectCatalogFromDoc(doc, null, limit, sheets, views, views3d, schedules);
+
+            if (includeLinks)
+            {
+                foreach (RevitLinkInstance link in new FilteredElementCollector(doc).OfClass(typeof(RevitLinkInstance)))
+                {
+                    var linkDoc = link.GetLinkDocument();
+                    if (linkDoc == null) continue;
+                    CollectCatalogFromDoc(linkDoc, linkDoc.Title ?? link.Name, limit, sheets, views, views3d, schedules);
+                }
+            }
+
+            views3d.Sort(StringComparer.OrdinalIgnoreCase);
+
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["document"] = doc.Title ?? string.Empty,
+                ["path"] = doc.PathName ?? string.Empty,
+                ["is_read_only"] = doc.IsReadOnly,
+                ["project_info"] = projInfo,
+                ["view_sheet_sets"] = viewSets,
+                ["dwg_setups"] = dwgSetups,
+                ["phases"] = phases,
+                ["views_3d"] = views3d,
+                ["sheets_count"] = sheets.Count,
+                ["sheets"] = sheets,
+                ["views_count"] = views.Count,
+                ["views"] = views,
+                ["schedules_count"] = schedules.Count,
+                ["schedules"] = schedules
+            };
+        }
+
+        private static void CollectCatalogFromDoc(
+            Document doc,
+            string linkName,
+            int limit,
+            List<object> sheets,
+            List<object> views,
+            List<string> views3d,
+            List<object> schedules)
+        {
+            var allSheets = new FilteredElementCollector(doc)
+                .OfClass(typeof(ViewSheet))
+                .Cast<ViewSheet>()
+                .Where(s => !s.IsTemplate)
+                .OrderBy(s => s.SheetNumber ?? string.Empty, Comparer<string>.Create(NaturalCompare))
+                .ToList();
+
+            foreach (var sh in allSheets)
+            {
+                if (sheets.Count >= limit) break;
+                var cand = BuildCandidate(doc, sh, linkName);
+                sheets.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["id"] = sh.Id.Value,
+                    ["number"] = sh.SheetNumber ?? string.Empty,
+                    ["name"] = sh.Name ?? string.Empty,
+                    ["section"] = GuessSectionParam(sh),
+                    ["revision"] = sh.get_Parameter(BuiltInParameter.SHEET_CURRENT_REVISION)?.AsString() ?? string.Empty,
+                    ["current_revision"] = sh.get_Parameter(BuiltInParameter.SHEET_CURRENT_REVISION)?.AsString() ?? string.Empty,
+                    ["paper"] = cand.PaperLabel,
+                    ["orientation"] = cand.Orientation,
+                    ["width_mm"] = Math.Round(cand.WidthMm, 1),
+                    ["height_mm"] = Math.Round(cand.HeightMm, 1),
+                    ["link"] = linkName ?? string.Empty
+                });
+            }
+
+            foreach (View v in new FilteredElementCollector(doc).OfClass(typeof(View)))
+            {
+                if (v == null || v.IsTemplate || v is ViewSheet) continue;
+
+                if (v is View3D v3d && linkName == null && !string.IsNullOrEmpty(v3d.Name))
+                    views3d.Add(v3d.Name);
+
+                if (v is ViewSchedule vs && !vs.IsTitleblockRevisionSchedule && !vs.IsInternalKeynoteSchedule)
+                {
+                    if (schedules.Count < limit)
+                    {
+                        int rows = 0;
+                        int cols = 0;
+                        try
+                        {
+                            var body = vs.GetTableData()?.GetSectionData(SectionType.Body);
+                            if (body != null)
+                            {
+                                rows = Math.Max(0, body.NumberOfRows);
+                                cols = Math.Max(0, body.NumberOfColumns);
+                            }
+                        }
+                        catch { }
+
+                        string catName = string.Empty;
+                        try
+                        {
+                            if (vs.Definition != null && vs.Definition.CategoryId != ElementId.InvalidElementId)
+                                catName = Category.GetCategory(doc, vs.Definition.CategoryId)?.Name ?? string.Empty;
+                        }
+                        catch { }
+
+                        schedules.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["id"] = vs.Id.Value,
+                            ["name"] = vs.Name ?? string.Empty,
+                            ["category"] = catName,
+                            ["rows"] = rows,
+                            ["cols"] = cols,
+                            ["link"] = linkName ?? string.Empty
+                        });
+                    }
+                }
+                else if (v.CanBePrinted && views.Count < limit)
+                {
+                    views.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["id"] = v.Id.Value,
+                        ["name"] = v.Name ?? string.Empty,
+                        ["type"] = v.ViewType.ToString(),
+                        ["view_type"] = v.ViewType.ToString(),
+                        ["scale"] = v.Scale,
+                        ["link"] = linkName ?? string.Empty
+                    });
+                }
+            }
+        }
+
+        private static string GuessSectionParam(ViewSheet sh)
+        {
+            string[] candidates =
+            {
+                "ADSK_Штамп Раздел проекта",
+                "ADSK_Раздел",
+                "Раздел проекта",
+                "Раздел",
+                "Sheet Folder",
+                "Discipline"
+            };
+            foreach (var name in candidates)
+            {
+                if (TryReadElementParam(sh, name, out string val) && !string.IsNullOrWhiteSpace(val))
+                    return val.Trim();
+            }
+            return string.Empty;
+        }
+
+        public static Dictionary<string, object> ExtractSchedulesData(Document doc, Dictionary<string, object> paramObj)
+        {
+            if (doc == null)
+                throw new InvalidOperationException("No active Revit document is open.");
+
+            var explicitIds = new HashSet<long>();
+            var idList = JsonCodec.GetList(paramObj, "ids");
+            if (idList != null)
+                foreach (var obj in idList)
+                    try { explicitIds.Add(Convert.ToInt64(obj)); } catch { }
+
+            var outSchedules = new List<object>();
+            foreach (ViewSchedule vs in new FilteredElementCollector(doc).OfClass(typeof(ViewSchedule)).Cast<ViewSchedule>())
+            {
+                if (vs == null || vs.IsTemplate || vs.IsTitleblockRevisionSchedule || vs.IsInternalKeynoteSchedule)
+                    continue;
+                if (explicitIds.Count > 0 && !explicitIds.Contains(vs.Id.Value))
+                    continue;
+
+                var table = vs.GetTableData();
+                string title = vs.Name ?? string.Empty;
+                var headers = new List<string>();
+                var rows = new List<List<string>>();
+                var totals = new List<string>();
+
+                if (table != null)
+                {
+                    var hdrSec = table.GetSectionData(SectionType.Header);
+                    if (hdrSec != null && hdrSec.NumberOfRows > 0 && hdrSec.NumberOfColumns > 0)
+                    {
+                        string t0 = vs.GetCellText(SectionType.Header, hdrSec.FirstRowNumber, hdrSec.FirstColumnNumber);
+                        if (!string.IsNullOrWhiteSpace(t0)) title = t0.Trim();
+                    }
+
+                    var body = table.GetSectionData(SectionType.Body);
+                    if (body != null && body.NumberOfRows > 0 && body.NumberOfColumns > 0)
+                    {
+                        int r0 = body.FirstRowNumber;
+                        int rLast = body.LastRowNumber;
+                        int c0 = body.FirstColumnNumber;
+                        int cLast = body.LastColumnNumber;
+
+                        // Row 0 of Body is usually the column headers when ShowHeaders is enabled
+                        int dataStart = r0;
+                        if (vs.Definition != null && vs.Definition.ShowHeaders && r0 <= rLast)
+                        {
+                            for (int c = c0; c <= cLast; c++)
+                                headers.Add((vs.GetCellText(SectionType.Body, r0, c) ?? string.Empty).Trim());
+                            dataStart = r0 + 1;
+                        }
+
+                        for (int r = dataStart; r <= rLast; r++)
+                        {
+                            var row = new List<string>();
+                            bool anyText = false;
+                            for (int c = c0; c <= cLast; c++)
+                            {
+                                string cell = (vs.GetCellText(SectionType.Body, r, c) ?? string.Empty).Trim();
+                                if (!string.IsNullOrEmpty(cell)) anyText = true;
+                                row.Add(cell);
+                            }
+                            if (anyText) rows.Add(row);
+                        }
+                    }
+
+                    var sumSec = table.GetSectionData(SectionType.Summary);
+                    if (sumSec != null && sumSec.NumberOfRows > 0 && sumSec.NumberOfColumns > 0)
+                    {
+                        for (int c = sumSec.FirstColumnNumber; c <= sumSec.LastColumnNumber; c++)
+                            totals.Add((vs.GetCellText(SectionType.Summary, sumSec.FirstRowNumber, c) ?? string.Empty).Trim());
+                    }
+                }
+
+                outSchedules.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["id"] = vs.Id.Value,
+                    ["name"] = vs.Name ?? string.Empty,
+                    ["title"] = title,
+                    ["headers"] = headers,
+                    ["rows"] = rows,
+                    ["totals"] = totals
+                });
+            }
+
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["document"] = doc.Title ?? string.Empty,
+                ["schedules"] = outSchedules
+            };
+        }
+
+        public static Dictionary<string, object> Execute(
+            Document doc,
+            Dictionary<string, object> paramObj,
+            List<Dictionary<string, object>> warnings)
+        {
+            if (doc == null)
+                throw new InvalidOperationException("No active Revit document is open.");
+
+            bool dryRun = JsonCodec.GetBool(paramObj, "dry_run", false);
+            string rawOutDir = JsonCodec.GetString(paramObj, "out_dir", string.Empty);
+            if (string.IsNullOrWhiteSpace(rawOutDir))
+                throw new InvalidOperationException("'out_dir' is required for batch_export.");
+
+            var now = DateTime.Now;
+            string outDir = Path.GetFullPath(ExpandGlobalTokens(rawOutDir, doc, now));
+
+            var selObj = JsonCodec.GetObject(paramObj, "selection") ?? new Dictionary<string, object>(StringComparer.Ordinal);
+            var nameObj = JsonCodec.GetObject(paramObj, "naming") ?? new Dictionary<string, object>(StringComparer.Ordinal);
+            var fmtsObj = JsonCodec.GetObject(paramObj, "formats") ?? new Dictionary<string, object>(StringComparer.Ordinal);
+            var postObj = JsonCodec.GetObject(paramObj, "post") ?? new Dictionary<string, object>(StringComparer.Ordinal);
+
+            string kind = (JsonCodec.GetString(selObj, "kind", "sheets") ?? "sheets").Trim().ToLowerInvariant();
+            string viewSetName = JsonCodec.GetString(selObj, "view_set", string.Empty);
+            bool includeLinks = JsonCodec.GetBool(selObj, "include_links", false);
+            var explicitIds = new HashSet<long>();
+            var idList = JsonCodec.GetList(selObj, "ids");
+            if (idList != null)
+                foreach (var obj in idList)
+                    try { explicitIds.Add(Convert.ToInt64(obj)); } catch { }
+
+            string namingTpl = JsonCodec.GetString(nameObj, "template", "{Sheet Number}_{Sheet Name}");
+            string folderBy = JsonCodec.GetString(nameObj, "folder_by", string.Empty);
+            bool translit = JsonCodec.GetBool(nameObj, "transliterate", false);
+            string sanitize = JsonCodec.GetString(nameObj, "sanitize", "_") ?? "_";
+
+            var pdfCfg = JsonCodec.GetObject(fmtsObj, "pdf");
+            var dwgCfg = JsonCodec.GetObject(fmtsObj, "dwg");
+            var imgCfg = JsonCodec.GetObject(fmtsObj, "images");
+            var ifcCfg = JsonCodec.GetObject(fmtsObj, "ifc");
+
+            bool pdfOn = pdfCfg != null && JsonCodec.GetBool(pdfCfg, "enabled", true);
+            bool dwgOn = dwgCfg != null && JsonCodec.GetBool(dwgCfg, "enabled", true);
+            bool imgOn = imgCfg != null && JsonCodec.GetBool(imgCfg, "enabled", true);
+            bool ifcOn = ifcCfg != null && JsonCodec.GetBool(ifcCfg, "enabled", true);
+
+            if (!pdfOn && !dwgOn && !imgOn && !ifcOn)
+                pdfOn = true;
+
+            var selected = CollectCandidates(doc, kind, viewSetName, explicitIds, includeLinks);
+            selected.Sort((a, b) => NaturalCompare(
+                a.Sheet?.SheetNumber ?? a.View.Name ?? string.Empty,
+                b.Sheet?.SheetNumber ?? b.View.Name ?? string.Empty));
+
+            if (!dryRun)
+                Directory.CreateDirectory(outDir);
+
+            var plannedFiles = new List<object>();
+            var exportedFiles = new List<object>();
+            var missingTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // 1. PDF export
+            if (pdfOn && selected.Count > 0)
+            {
+                bool combine = JsonCodec.GetBool(pdfCfg, "combine", false);
+                bool combineOnly = JsonCodec.GetBool(pdfCfg, "combine_only", false);
+                string combineBy = JsonCodec.GetString(pdfCfg, "combine_by", string.Empty);
+                string combineNameTpl = JsonCodec.GetString(pdfCfg, "combine_name", "{Document}_{YYYY-MM-DD}");
+
+                if (!combineOnly)
+                {
+                    foreach (var item in selected)
+                    {
+                        if (item.View is ViewSchedule) continue;
+                        string sub = ExpandFolder(item, folderBy, "PDF", now, missingTokens, translit, sanitize);
+                        string stem = ExpandTemplate(item, namingTpl, "PDF", now, missingTokens, translit, sanitize);
+                        string dest = Path.Combine(string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub), stem + ".pdf");
+                        plannedFiles.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["format"] = "pdf",
+                            ["path"] = dest,
+                            ["view_id"] = item.View.Id.Value,
+                            ["paper"] = item.PaperLabel
+                        });
+
+                        if (!dryRun)
+                        {
+                            try
+                            {
+                                var opts = BuildPdfOptions(pdfCfg, item.Sheet != null, false, stem);
+                                ExportCombinedPdf(item.SourceDoc, new List<ElementId> { item.View.Id }, opts, dest);
+                                exportedFiles.Add(MakeEntry("pdf", dest, item));
+                            }
+                            catch (Exception ex)
+                            {
+                                AddWarn(warnings, "pdf_export", $"PDF failed for '{item.View.Name}': {ex.Message}");
+                            }
+                        }
+                    }
+                }
+
+                if (combine || combineOnly || !string.IsNullOrWhiteSpace(combineBy))
+                {
+                    var groups = new Dictionary<string, List<CandidateItem>>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var item in selected)
+                    {
+                        if (item.View is ViewSchedule) continue;
+                        string gk = string.IsNullOrWhiteSpace(combineBy)
+                            ? "__ALL__"
+                            : (ResolveTokenValue(item, combineBy, "PDF", now, out _) ?? "Other");
+                        if (string.IsNullOrWhiteSpace(gk)) gk = "Other";
+                        if (!groups.ContainsKey(gk)) groups[gk] = new List<CandidateItem>();
+                        groups[gk].Add(item);
+                    }
+
+                    foreach (var kv in groups)
+                    {
+                        var byDoc = kv.Value.GroupBy(c => c.SourceDoc).First();
+                        var ids = byDoc.Select(c => c.View.Id).ToList();
+                        string sub = ExpandGlobalFolder(folderBy, doc, "PDF", now, translit, sanitize);
+                        string stem = SanitizeFileName(
+                            ExpandGlobalTokens(combineNameTpl, doc, now) + (kv.Key == "__ALL__" ? string.Empty : "_" + kv.Key),
+                            translit, sanitize);
+                        string dest = Path.Combine(string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub), stem + ".pdf");
+                        plannedFiles.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["format"] = "pdf_combined",
+                            ["path"] = dest,
+                            ["pages"] = ids.Count
+                        });
+
+                        if (!dryRun)
+                        {
+                            try
+                            {
+                                var opts = BuildPdfOptions(pdfCfg, byDoc.First().Sheet != null, true, stem);
+                                ExportCombinedPdf(byDoc.Key, ids, opts, dest);
+                                exportedFiles.Add(MakeModelEntry("pdf_combined", dest, stem));
+                            }
+                            catch (Exception ex)
+                            {
+                                AddWarn(warnings, "pdf_combine", $"Combined PDF failed: {ex.Message}");
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. DWG export
+            if (dwgOn && selected.Count > 0)
+            {
+                string setupName = JsonCodec.GetString(dwgCfg, "setup", string.Empty);
+                bool mergedViews = JsonCodec.GetBool(dwgCfg, "merged_views", true);
+                bool sharedCoords = JsonCodec.GetBool(dwgCfg, "shared_coords", true);
+                string acadVer = JsonCodec.GetString(dwgCfg, "version", "ACAD2018");
+                bool cleanupPcp = JsonCodec.GetBool(dwgCfg, "cleanup_pcp", true);
+
+                foreach (var item in selected)
+                {
+                    if (item.View is ViewSchedule) continue;
+                    string sub = ExpandFolder(item, folderBy, "DWG", now, missingTokens, translit, sanitize);
+                    string stem = ExpandTemplate(item, namingTpl, "DWG", now, missingTokens, translit, sanitize);
+                    string dest = Path.Combine(string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub), stem + ".dwg");
+                    plannedFiles.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["format"] = "dwg",
+                        ["path"] = dest,
+                        ["view_id"] = item.View.Id.Value
+                    });
+
+                    if (!dryRun)
+                    {
+                        try
+                        {
+                            var opts = BuildDwgOptions(item.SourceDoc, setupName, mergedViews, sharedCoords, acadVer);
+                            ExportSingleDwg(item.SourceDoc, item.View.Id, opts, dest, cleanupPcp);
+                            exportedFiles.Add(MakeEntry("dwg", dest, item));
+                        }
+                        catch (Exception ex)
+                        {
+                            AddWarn(warnings, "dwg_export", $"DWG failed for '{item.View.Name}': {ex.Message}");
+                        }
+                    }
+                }
+            }
+
+            // 3. Images (PNG/JPG/TIFF)
+            if (imgOn && selected.Count > 0)
+            {
+                string imgFmt = (JsonCodec.GetString(imgCfg, "format", "png") ?? "png").Trim().ToLowerInvariant();
+                int widthPx = JsonCodec.GetInt(imgCfg, "width_px", 3840);
+                int dpi = JsonCodec.GetInt(imgCfg, "dpi", 300);
+                string ext = imgFmt == "jpeg" ? "jpg" : (imgFmt == "tiff" ? "tif" : imgFmt);
+
+                foreach (var item in selected)
+                {
+                    if (item.View is ViewSchedule) continue;
+                    string sub = ExpandFolder(item, folderBy, ext.ToUpperInvariant(), now, missingTokens, translit, sanitize);
+                    string stem = ExpandTemplate(item, namingTpl, ext.ToUpperInvariant(), now, missingTokens, translit, sanitize);
+                    string dest = Path.Combine(string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub), stem + "." + ext);
+                    plannedFiles.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["format"] = ext,
+                        ["path"] = dest,
+                        ["view_id"] = item.View.Id.Value
+                    });
+
+                    if (!dryRun)
+                    {
+                        try
+                        {
+                            ExportSingleImage(item.SourceDoc, item.View.Id, imgFmt, widthPx, dpi, dest);
+                            exportedFiles.Add(MakeEntry(ext, dest, item));
+                        }
+                        catch (Exception ex)
+                        {
+                            AddWarn(warnings, "image_export", $"Image failed for '{item.View.Name}': {ex.Message}");
+                        }
+                    }
+                }
+            }
+
+            // 4. Model-level IFC export (Full Moscow AGR & Revit IFC Exporter options!)
+            if (ifcOn)
+            {
+                string fileStem = JsonCodec.GetString(ifcCfg, "file_name", "{Document}_{YYYY-MM-DD}");
+                string sub = ExpandGlobalFolder(folderBy, doc, "IFC", now, translit, sanitize);
+                string stem = SanitizeFileName(ExpandGlobalTokens(fileStem, doc, now), translit, sanitize);
+                string dest = Path.Combine(string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub), stem + ".ifc");
+
+                plannedFiles.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["format"] = "ifc",
+                    ["path"] = dest
+                });
+
+                if (!dryRun)
+                {
+                    try
+                    {
+                        ExportIfc(doc, ifcCfg, dest);
+                        exportedFiles.Add(MakeModelEntry("ifc", dest, stem));
+                    }
+                    catch (Exception ex)
+                    {
+                        AddWarn(warnings, "ifc_export", $"IFC export failed: {ex.Message}");
+                    }
+                }
+            }
+
+            // 5. Post-processing (optional ZIP)
+            string zipPath = null;
+            if (!dryRun && JsonCodec.GetBool(postObj, "zip", false))
+            {
+                zipPath = outDir.TrimEnd('\\', '/') + ".zip";
+                if (File.Exists(zipPath)) File.Delete(zipPath);
+                ZipFile.CreateFromDirectory(outDir, zipPath, CompressionLevel.Optimal, includeBaseDirectory: false);
+            }
+
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["document"] = doc.Title ?? string.Empty,
+                ["dry_run"] = dryRun,
+                ["out_dir"] = outDir,
+                ["selected_count"] = selected.Count,
+                ["planned_count"] = plannedFiles.Count,
+                ["exported_count"] = exportedFiles.Count,
+                ["zip_path"] = zipPath,
+                ["planned"] = plannedFiles,
+                ["exported"] = exportedFiles
+            };
+        }
+
+        private static PDFExportOptions BuildPdfOptions(Dictionary<string, object> cfg, bool isSheet, bool combine, string fileName)
+        {
+            var opts = new PDFExportOptions
+            {
+                Combine = combine,
+                FileName = fileName,
+                PaperFormat = ParsePaperFormat(JsonCodec.GetString(cfg, "paper_format", "default")),
+                PaperOrientation = ParseOrientation(JsonCodec.GetString(cfg, "orientation", "auto")),
+                PaperPlacement = string.Equals(JsonCodec.GetString(cfg, "placement", "center"), "offset", StringComparison.OrdinalIgnoreCase)
+                    ? PaperPlacementType.LowerLeft
+                    : PaperPlacementType.Center,
+                HideCropBoundaries = JsonCodec.GetBool(cfg, "hide_crop", true),
+                HideReferencePlane = JsonCodec.GetBool(cfg, "hide_ref_planes", true),
+                HideScopeBoxes = JsonCodec.GetBool(cfg, "hide_scope_boxes", true),
+                HideUnreferencedViewTags = JsonCodec.GetBool(cfg, "hide_unreferenced_tags", true),
+                MaskCoincidentLines = JsonCodec.GetBool(cfg, "mask_coincident", false),
+                AlwaysUseRaster = !JsonCodec.GetBool(cfg, "vector", true),
+                StopOnError = false
+            };
+
+            string zoomMode = (JsonCodec.GetString(cfg, "zoom", isSheet ? "100" : "fit") ?? "100").Trim().ToLowerInvariant();
+            if (zoomMode == "fit" || zoomMode == "fit_to_page")
+            {
+                opts.ZoomType = ZoomType.FitToPage;
+            }
+            else
+            {
+                opts.ZoomType = ZoomType.Zoom;
+                opts.ZoomPercentage = JsonCodec.GetInt(cfg, "zoom_percent", 100);
+            }
+
+            string color = (JsonCodec.GetString(cfg, "color", "color") ?? "color").Trim().ToLowerInvariant();
+            if (color == "grayscale" || color == "gray") opts.ColorDepth = ColorDepthType.GrayScale;
+            else if (color == "bw" || color == "black_and_white" || color == "blackline") opts.ColorDepth = ColorDepthType.BlackLine;
+            else opts.ColorDepth = ColorDepthType.Color;
+
+            int dpi = JsonCodec.GetInt(cfg, "raster_dpi", 300);
+            if (dpi >= 600) opts.RasterQuality = RasterQualityType.Presentation;
+            else if (dpi >= 300) opts.RasterQuality = RasterQualityType.High;
+            else if (dpi >= 150) opts.RasterQuality = RasterQualityType.Medium;
+            else opts.RasterQuality = RasterQualityType.Low;
+
+            return opts;
+        }
+
+        private static ExportPaperFormat ParsePaperFormat(string raw)
+        {
+            switch ((raw ?? "default").Trim().ToUpperInvariant())
+            {
+                case "A0": return ExportPaperFormat.ISO_A0;
+                case "A1": return ExportPaperFormat.ISO_A1;
+                case "A2": return ExportPaperFormat.ISO_A2;
+                case "A3": return ExportPaperFormat.ISO_A3;
+                case "A4": return ExportPaperFormat.ISO_A4;
+                case "LETTER": return ExportPaperFormat.ANSI_A;
+                case "TABLOID": return ExportPaperFormat.ANSI_B;
+                default: return ExportPaperFormat.Default;
+            }
+        }
+
+        private static PageOrientationType ParseOrientation(string raw)
+        {
+            switch ((raw ?? "auto").Trim().ToLowerInvariant())
+            {
+                case "landscape":
+                case "land": return PageOrientationType.Landscape;
+                case "portrait":
+                case "port": return PageOrientationType.Portrait;
+                default: return PageOrientationType.Auto;
+            }
+        }
+
+        private static void ExportIfc(Document doc, Dictionary<string, object> cfg, string destPath)
+        {
+            string tempDir = CreateTempDir("ifc");
+            try
+            {
+                int sb = JsonCodec.GetInt(cfg, "space_boundaries", 0);
+                var opts = new IFCExportOptions
+                {
+                    SpaceBoundaryLevel = Math.Max(0, Math.Min(2, sb)),
+                    WallAndColumnSplitting = JsonCodec.GetBool(cfg, "split_walls_by_level", false),
+                    ExportBaseQuantities = JsonCodec.GetBool(cfg, "base_quantities", false)
+                };
+
+                string ver = (JsonCodec.GetString(cfg, "version", "IFC4RV") ?? "IFC4RV").Trim().ToUpperInvariant();
+                if (ver == "IFC2X3" || ver == "IFC2X3CV2") opts.FileVersion = IFCVersion.IFC2x3CV2;
+                else if (ver == "IFC4DTV") opts.FileVersion = IFCVersion.IFC4DTV;
+                else opts.FileVersion = IFCVersion.IFC4RV;
+
+                string viewName = JsonCodec.GetString(cfg, "view", string.Empty);
+                if (!string.IsNullOrWhiteSpace(viewName))
+                {
+                    var v = new FilteredElementCollector(doc)
+                        .OfClass(typeof(View))
+                        .Cast<View>()
+                        .FirstOrDefault(x => !x.IsTemplate && string.Equals(x.Name, viewName, StringComparison.OrdinalIgnoreCase));
+                    if (v != null)
+                        opts.FilterViewId = v.Id;
+                }
+
+                string classMap = JsonCodec.GetString(cfg, "class_mapping_file", string.Empty);
+                if (!string.IsNullOrWhiteSpace(classMap) && File.Exists(classMap))
+                    opts.FamilyMappingFile = classMap;
+
+                string phaseName = JsonCodec.GetString(cfg, "phase", string.Empty);
+                if (!string.IsNullOrWhiteSpace(phaseName))
+                {
+                    foreach (Phase ph in doc.Phases)
+                    {
+                        if (string.Equals(ph.Name, phaseName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            opts.AddOption("ActivePhase", ph.Id.Value.ToString(CultureInfo.InvariantCulture));
+                            break;
+                        }
+                    }
+                }
+
+                // Detail level (LOD): ExtraLow=0, Low=0.25, Medium=0.5, High=1
+                string lod = (JsonCodec.GetString(cfg, "detail_level", "low") ?? "low").Trim().ToLowerInvariant();
+                string lodVal = lod == "extra_low" ? "0" : (lod == "medium" || lod == "med" ? "0.5" : (lod == "high" ? "1" : "0.25"));
+                opts.AddOption("TessellationLevelOfDetail", lodVal);
+
+                // Coordinates (SitePlacement): 0=Shared, 1=Survey, 2=ProjectBasePoint, 3=Internal
+                string coords = (JsonCodec.GetString(cfg, "coordinates", "shared") ?? "shared").Trim().ToLowerInvariant();
+                string siteVal = coords == "survey" ? "1" : (coords == "pbp" || coords == "project_base" ? "2" : (coords == "internal" ? "3" : "0"));
+                opts.AddOption("SitePlacement", siteVal);
+
+                opts.AddOption("VisibleElementsOfCurrentView", JsonCodec.GetBool(cfg, "visible_only", true) ? "true" : "false");
+                opts.AddOption("ExportRoomsInView", JsonCodec.GetBool(cfg, "export_rooms_in_3d", true) ? "true" : "false");
+                opts.AddOption("Export2DElements", JsonCodec.GetBool(cfg, "export_2d_elements", true) ? "true" : "false");
+                opts.AddOption("ExportIFCCommonPropertySets", JsonCodec.GetBool(cfg, "ifc_common_psets", true) ? "true" : "false");
+                opts.AddOption("ExportInternalRevitPropertySets", JsonCodec.GetBool(cfg, "revit_psets", false) ? "true" : "false");
+                opts.AddOption("ExportSchedulesAsPsets", JsonCodec.GetBool(cfg, "schedules_as_psets", false) ? "true" : "false");
+                opts.AddOption("ExportMaterialPsets", JsonCodec.GetBool(cfg, "material_psets", false) ? "true" : "false");
+                opts.AddOption("IncludeSiteElevation", JsonCodec.GetBool(cfg, "include_site_elevation", true) ? "true" : "false");
+
+                bool storeGuid = JsonCodec.GetBool(cfg, "store_ifc_guid", false) && !doc.IsReadOnly;
+                opts.AddOption("StoreIFCGUID", storeGuid ? "true" : "false");
+
+                string userPsets = JsonCodec.GetString(cfg, "user_psets_file", string.Empty);
+                if (!string.IsNullOrWhiteSpace(userPsets) && File.Exists(userPsets))
+                {
+                    opts.AddOption("ExportUserDefinedPsets", "true");
+                    opts.AddOption("ExportUserDefinedPsetsFileName", userPsets);
+                }
+
+                string paramMap = JsonCodec.GetString(cfg, "param_mapping_file", string.Empty);
+                if (!string.IsNullOrWhiteSpace(paramMap) && File.Exists(paramMap))
+                {
+                    opts.AddOption("ExportUserDefinedParameterMapping", "true");
+                    opts.AddOption("ExportUserDefinedParameterMappingFileName", paramMap);
+                }
+
+                string ifcFileName = Path.GetFileName(destPath);
+                if (string.IsNullOrWhiteSpace(ifcFileName)) ifcFileName = "out.ifc";
+                using (var tx = new Transaction(doc, "bimplot: export IFC"))
+                {
+                    tx.Start();
+                    doc.Export(tempDir, ifcFileName, opts);
+                    if (storeGuid) tx.Commit();
+                    else tx.RollBack();
+                }
+
+                string produced = Path.Combine(tempDir, ifcFileName);
+                if (!File.Exists(produced))
+                    produced = Directory.GetFiles(tempDir, "*.ifc").FirstOrDefault();
+                if (string.IsNullOrEmpty(produced) || !File.Exists(produced))
+                    throw new InvalidOperationException("Revit IFC export did not produce an .ifc file.");
+                CopyToDest(produced, destPath);
+            }
+            finally
+            {
+                SafeDeleteDir(tempDir);
+            }
+        }
+
+        private static void ExportCombinedPdf(Document doc, IList<ElementId> viewIds, PDFExportOptions opts, string destPath)
+        {
+            string tempDir = CreateTempDir("pdf");
+            try
+            {
+                bool ok = doc.Export(tempDir, viewIds, opts);
+                var produced = Directory.GetFiles(tempDir, "*.pdf")
+                    .OrderByDescending(f => new FileInfo(f).Length)
+                    .FirstOrDefault();
+                if (!ok || string.IsNullOrEmpty(produced))
+                    throw new InvalidOperationException("Revit PDF export did not produce a PDF.");
+                CopyToDest(produced, destPath);
+            }
+            finally { SafeDeleteDir(tempDir); }
+        }
+
+        private static DWGExportOptions BuildDwgOptions(Document doc, string setupName, bool mergedViews, bool sharedCoords, string acadVer)
+        {
+            DWGExportOptions opts = null;
+            if (!string.IsNullOrWhiteSpace(setupName))
+            {
+                try { opts = DWGExportOptions.GetPredefinedOptions(doc, setupName); }
+                catch { opts = null; }
+            }
+            if (opts == null) opts = new DWGExportOptions();
+            opts.MergedViews = mergedViews;
+            opts.SharedCoords = sharedCoords;
+            switch ((acadVer ?? "ACAD2018").Trim().ToUpperInvariant())
+            {
+                case "2013": case "ACAD2013": opts.FileVersion = ACADVersion.R2013; break;
+                case "2010": case "ACAD2010": opts.FileVersion = ACADVersion.R2010; break;
+                case "2007": case "ACAD2007": opts.FileVersion = ACADVersion.R2007; break;
+                default: opts.FileVersion = ACADVersion.R2018; break;
+            }
+            return opts;
+        }
+
+        private static void ExportSingleDwg(Document doc, ElementId viewId, DWGExportOptions opts, string destPath, bool cleanupPcp)
+        {
+            string tempDir = CreateTempDir("dwg");
+            try
+            {
+                bool ok = doc.Export(tempDir, "out", new List<ElementId> { viewId }, opts);
+                var dwgs = Directory.GetFiles(tempDir, "*.dwg")
+                    .OrderByDescending(f => new FileInfo(f).Length)
+                    .ToList();
+                if (!ok || dwgs.Count == 0)
+                    throw new InvalidOperationException("Revit DWG export did not produce a DWG.");
+                CopyToDest(dwgs[0], destPath);
+
+                if (!opts.MergedViews && dwgs.Count > 1)
+                {
+                    var destDir = Path.GetDirectoryName(destPath);
+                    foreach (var xref in dwgs.Skip(1))
+                        File.Copy(xref, Path.Combine(destDir, Path.GetFileName(xref)), overwrite: true);
+                }
+                if (!cleanupPcp)
+                {
+                    var destDir = Path.GetDirectoryName(destPath);
+                    foreach (var pcp in Directory.GetFiles(tempDir, "*.pcp"))
+                        File.Copy(pcp, Path.Combine(destDir, Path.GetFileName(pcp)), overwrite: true);
+                }
+            }
+            finally { SafeDeleteDir(tempDir); }
+        }
+
+        private static void ExportSingleImage(Document doc, ElementId viewId, string imgFmt, int widthPx, int dpi, string destPath)
+        {
+            string tempDir = CreateTempDir("img");
+            try
+            {
+                var fileType = imgFmt == "jpg" || imgFmt == "jpeg" ? ImageFileType.JPEGLossless
+                    : (imgFmt == "tiff" || imgFmt == "tif" ? ImageFileType.TIFF : ImageFileType.PNG);
+                var res = dpi >= 600 ? ImageResolution.DPI_600
+                    : (dpi >= 300 ? ImageResolution.DPI_300
+                    : (dpi >= 150 ? ImageResolution.DPI_150 : ImageResolution.DPI_72));
+
+                var opts = new ImageExportOptions
+                {
+                    FilePath = Path.Combine(tempDir, "out"),
+                    ExportRange = ExportRange.SetOfViews,
+                    ZoomType = ZoomFitType.FitToPage,
+                    FitDirection = FitDirectionType.Horizontal,
+                    PixelSize = widthPx,
+                    ImageResolution = res,
+                    HLRandWFViewsFileType = fileType,
+                    ShadowViewsFileType = fileType,
+                    ShouldCreateWebSite = false
+                };
+                opts.SetViewsAndSheets(new List<ElementId> { viewId });
+                doc.ExportImage(opts);
+
+                var produced = Directory.GetFiles(tempDir)
+                    .Where(f => f.EndsWith(".png", StringComparison.OrdinalIgnoreCase)
+                             || f.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase)
+                             || f.EndsWith(".tif", StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(f => new FileInfo(f).Length)
+                    .FirstOrDefault();
+                if (string.IsNullOrEmpty(produced))
+                    throw new InvalidOperationException("Revit ExportImage did not produce an image.");
+                CopyToDest(produced, destPath);
+            }
+            finally { SafeDeleteDir(tempDir); }
+        }
+
+        private static List<CandidateItem> CollectCandidates(Document hostDoc, string kind, string viewSetName, HashSet<long> explicitIds, bool includeLinks)
+        {
+            var items = new List<CandidateItem>();
+            CollectFromDoc(hostDoc, null, kind, viewSetName, explicitIds, items);
+            if (includeLinks)
+            {
+                foreach (RevitLinkInstance link in new FilteredElementCollector(hostDoc).OfClass(typeof(RevitLinkInstance)))
+                {
+                    var ld = link.GetLinkDocument();
+                    if (ld != null) CollectFromDoc(ld, ld.Title ?? link.Name, kind, viewSetName, explicitIds, items);
+                }
+            }
+            return items;
+        }
+
+        private static void CollectFromDoc(Document doc, string linkName, string kind, string viewSetName, HashSet<long> explicitIds, List<CandidateItem> target)
+        {
+            HashSet<long> setIds = null;
+            if (!string.IsNullOrWhiteSpace(viewSetName))
+            {
+                var vss = new FilteredElementCollector(doc).OfClass(typeof(ViewSheetSet)).Cast<ViewSheetSet>()
+                    .FirstOrDefault(s => string.Equals(s.Name, viewSetName, StringComparison.OrdinalIgnoreCase));
+                if (vss != null && vss.Views != null)
+                {
+                    setIds = new HashSet<long>();
+                    foreach (View v in vss.Views) setIds.Add(v.Id.Value);
+                }
+            }
+
+            foreach (View v in new FilteredElementCollector(doc).OfClass(typeof(View)).Cast<View>())
+            {
+                if (v == null || v.IsTemplate) continue;
+                bool isSheet = v is ViewSheet;
+                bool isSched = v is ViewSchedule;
+                if (kind == "sheets" && !isSheet) continue;
+                if (kind == "views" && (isSheet || isSched || !v.CanBePrinted)) continue;
+                if (kind == "schedules" && !isSched) continue;
+                if (setIds != null && !setIds.Contains(v.Id.Value)) continue;
+                if (explicitIds.Count > 0 && !explicitIds.Contains(v.Id.Value)) continue;
+                target.Add(BuildCandidate(doc, v, linkName));
+            }
+        }
+
+        private static CandidateItem BuildCandidate(Document doc, View view, string linkName)
+        {
+            var cand = new CandidateItem
+            {
+                SourceDoc = doc,
+                LinkName = linkName,
+                View = view,
+                PaperLabel = "Auto",
+                Orientation = "Landscape"
+            };
+            if (view is ViewSheet sh)
+            {
+                var tb = new FilteredElementCollector(doc, sh.Id)
+                    .OfCategory(BuiltInCategory.OST_TitleBlocks)
+                    .OfClass(typeof(FamilyInstance))
+                    .Cast<FamilyInstance>()
+                    .FirstOrDefault();
+                cand.TitleBlock = tb;
+                if (tb != null)
+                {
+                    var wp = tb.get_Parameter(BuiltInParameter.SHEET_WIDTH);
+                    var hp = tb.get_Parameter(BuiltInParameter.SHEET_HEIGHT);
+                    if (wp != null && hp != null)
+                    {
+                        cand.WidthMm = UnitUtils.ConvertFromInternalUnits(wp.AsDouble(), UnitTypeId.Millimeters);
+                        cand.HeightMm = UnitUtils.ConvertFromInternalUnits(hp.AsDouble(), UnitTypeId.Millimeters);
+                        cand.Orientation = cand.HeightMm > cand.WidthMm ? "Portrait" : "Landscape";
+                        cand.PaperLabel = ClassifyPaperSize(cand.WidthMm, cand.HeightMm);
+                    }
+                }
+            }
+            return cand;
+        }
+
+        private static string ClassifyPaperSize(double wMm, double hMm)
+        {
+            if (wMm <= 10 || hMm <= 10) return "Auto";
+            double lo = Math.Min(wMm, hMm);
+            double hi = Math.Max(wMm, hMm);
+            bool Near(double a, double b) => Math.Abs(a - b) <= 12.0;
+            if (Near(lo, 210) && Near(hi, 297)) return "A4";
+            if (Near(lo, 297) && Near(hi, 420)) return "A3";
+            if (Near(lo, 420) && Near(hi, 594)) return "A2";
+            if (Near(lo, 594) && Near(hi, 841)) return "A1";
+            if (Near(lo, 841) && Near(hi, 1189)) return "A0";
+            if (Near(lo, 762) && Near(hi, 1067)) return "ARCH E1";
+            if (Near(lo, 914) && Near(hi, 1219)) return "ARCH E";
+            if (Near(lo, 610) && Near(hi, 914)) return "ARCH D";
+            if (Near(lo, 457) && Near(hi, 610)) return "ARCH C";
+            if (Near(lo, 279) && Near(hi, 432)) return "ANSI B";
+            if (Near(lo, 216) && Near(hi, 279)) return "ANSI A";
+            var gost = new[] { ("A4", 297.0, 210.0), ("A3", 420.0, 297.0), ("A2", 594.0, 420.0), ("A1", 841.0, 594.0) };
+            foreach (var (name, shortSide, step) in gost)
+            {
+                if (Near(lo, shortSide))
+                {
+                    int mult = (int)Math.Round(hi / step);
+                    if (mult >= 2 && mult <= 9 && Near(hi, mult * step))
+                        return $"{name}x{mult}";
+                }
+            }
+            return $"{Math.Round(wMm)}x{Math.Round(hMm)}mm";
+        }
+
+        private static string ExpandTemplate(CandidateItem item, string tpl, string fmt, DateTime now, HashSet<string> missing, bool translit, bool sanitizeStr) =>
+            ExpandTemplateRaw(item, tpl, fmt, now, missing, translit, sanitizeStr ? "_" : "");
+
+        private static string ExpandTemplate(CandidateItem item, string tpl, string fmt, DateTime now, HashSet<string> missing, bool translit, string sanitize) =>
+            ExpandTemplateRaw(item, tpl, fmt, now, missing, translit, sanitize);
+
+        private static string ExpandTemplateRaw(CandidateItem item, string tpl, string fmt, DateTime now, HashSet<string> missing, bool translit, string sanitize)
+        {
+            string expanded = TokenRx.Replace(tpl ?? "{Number}_{Name}", m =>
+            {
+                string key = m.Groups[1].Value.Trim();
+                string val = ResolveTokenValue(item, key, fmt, now, out bool found);
+                if (!found) missing.Add(key);
+                return val ?? string.Empty;
+            });
+            return SanitizeFileName(expanded, translit, sanitize);
+        }
+
+        private static string ExpandFolder(CandidateItem item, string folderBy, string fmt, DateTime now, HashSet<string> missing, bool translit, string sanitize)
+        {
+            if (string.IsNullOrWhiteSpace(folderBy)) return string.Empty;
+            var parts = folderBy.Replace('\\', '/').Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+            var clean = new List<string>();
+            foreach (var p in parts)
+            {
+                string v = ExpandTemplateRaw(item, p, fmt, now, missing, translit, sanitize);
+                if (!string.IsNullOrWhiteSpace(v)) clean.Add(v);
+            }
+            return clean.Count > 0 ? Path.Combine(clean.ToArray()) : string.Empty;
+        }
+
+        private static string ExpandGlobalTokens(string tpl, Document doc, DateTime now)
+        {
+            return TokenRx.Replace(tpl ?? string.Empty, m =>
+            {
+                string key = m.Groups[1].Value.Trim();
+                if (TryResolveGlobal(doc, key, string.Empty, now, out string v)) return v;
+                if (doc?.ProjectInformation != null && TryReadElementParam(doc.ProjectInformation, key, out string pv)) return pv;
+                return string.Empty;
+            });
+        }
+
+        private static string ExpandGlobalFolder(string folderBy, Document doc, string fmt, DateTime now, bool translit, string sanitize)
+        {
+            if (string.IsNullOrWhiteSpace(folderBy)) return string.Empty;
+            var parts = folderBy.Replace('\\', '/').Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+            var clean = new List<string>();
+            foreach (var p in parts)
+            {
+                string v = TokenRx.Replace(p, m =>
+                {
+                    string k = m.Groups[1].Value.Trim();
+                    return TryResolveGlobal(doc, k, fmt, now, out string gv) ? gv : string.Empty;
+                });
+                v = SanitizeFileName(v, translit, sanitize);
+                if (!string.IsNullOrWhiteSpace(v)) clean.Add(v);
+            }
+            return clean.Count > 0 ? Path.Combine(clean.ToArray()) : string.Empty;
+        }
+
+        private static bool TryResolveGlobal(Document doc, string key, string fmt, DateTime now, out string val)
+        {
+            switch (key.ToLowerInvariant())
+            {
+                case "yyyy-mm-dd": case "date": val = now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); return true;
+                case "yyyy": val = now.ToString("yyyy", CultureInfo.InvariantCulture); return true;
+                case "mm": val = now.ToString("MM", CultureInfo.InvariantCulture); return true;
+                case "dd": val = now.ToString("dd", CultureInfo.InvariantCulture); return true;
+                case "format": val = fmt ?? string.Empty; return true;
+                case "document": case "doc": val = doc?.Title ?? string.Empty; return true;
+                case "project": case "project number": case "project_number": val = doc?.ProjectInformation?.Number ?? string.Empty; return true;
+                case "project name": case "project_name": val = doc?.ProjectInformation?.Name ?? string.Empty; return true;
+                default: val = null; return false;
+            }
+        }
+
+        private static string ResolveTokenValue(CandidateItem item, string key, string fmt, DateTime now, out bool found)
+        {
+            if (TryResolveGlobal(item.SourceDoc, key, fmt, now, out string gv)) { found = true; return gv; }
+            string k = key.Trim().ToLowerInvariant();
+            var sh = item.Sheet;
+            var v = item.View;
+            switch (k)
+            {
+                case "number": case "sheet number": case "sheet_number":
+                    found = true; return sh?.SheetNumber ?? v.Name ?? string.Empty;
+                case "name": case "sheet name": case "sheet_name": case "view name":
+                    found = true; return v.Name ?? string.Empty;
+                case "section":
+                    found = sh != null; return sh != null ? GuessSectionParam(sh) : string.Empty;
+                case "rev": case "revision": case "current revision":
+                    found = sh != null; return sh?.get_Parameter(BuiltInParameter.SHEET_CURRENT_REVISION)?.AsString() ?? string.Empty;
+                case "paper": case "paper_format":
+                    found = true; return item.PaperLabel;
+            }
+            if (TryReadElementParam(v, key, out string vv)) { found = true; return vv; }
+            if (item.TitleBlock != null && TryReadElementParam(item.TitleBlock, key, out string tv)) { found = true; return tv; }
+            found = false;
+            return string.Empty;
+        }
+
+        private static bool TryReadElementParam(Element el, string name, out string val)
+        {
+            val = string.Empty;
+            if (el == null || string.IsNullOrWhiteSpace(name)) return false;
+            var p = el.LookupParameter(name);
+            if (p == null) return false;
+            if (p.StorageType == StorageType.String) val = p.AsString() ?? string.Empty;
+            else val = p.AsValueString() ?? string.Empty;
+            return true;
+        }
+
+        private static string SanitizeFileName(string raw, bool translit, string repl)
+        {
+            string s = (raw ?? string.Empty).Trim();
+            if (translit)
+            {
+                var sb = new StringBuilder(s.Length);
+                foreach (char c in s) sb.Append(TranslitMap.TryGetValue(c, out string r) ? r : c.ToString());
+                s = sb.ToString();
+            }
+            foreach (char inv in Path.GetInvalidFileNameChars())
+                s = s.Replace(inv.ToString(), repl);
+            s = Regex.Replace(s, @"\s+", "_");
+            s = Regex.Replace(s, @"_{2,}", "_").Trim('_', '.', ' ');
+            return string.IsNullOrEmpty(s) ? "export" : s;
+        }
+
+        private static int NaturalCompare(string a, string b)
+        {
+            var ca = NatChunkRx.Matches(a ?? string.Empty);
+            var cb = NatChunkRx.Matches(b ?? string.Empty);
+            int len = Math.Min(ca.Count, cb.Count);
+            for (int i = 0; i < len; i++)
+            {
+                string sa = ca[i].Value;
+                string sb = cb[i].Value;
+                if (long.TryParse(sa, out long na) && long.TryParse(sb, out long nb))
+                {
+                    int c = na.CompareTo(nb);
+                    if (c != 0) return c;
+                }
+                else
+                {
+                    int c = StringComparer.OrdinalIgnoreCase.Compare(sa, sb);
+                    if (c != 0) return c;
+                }
+            }
+            return ca.Count.CompareTo(cb.Count);
+        }
+
+        private static Dictionary<string, object> MakeEntry(string fmt, string path, CandidateItem item) =>
+            new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["format"] = fmt,
+                ["path"] = path,
+                ["view"] = item.View.Name ?? string.Empty,
+                ["bytes"] = File.Exists(path) ? new FileInfo(path).Length : 0L,
+                ["sha256"] = ComputeSha256(path)
+            };
+
+        private static Dictionary<string, object> MakeModelEntry(string fmt, string path, string label) =>
+            new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["format"] = fmt,
+                ["path"] = path,
+                ["view"] = label,
+                ["bytes"] = File.Exists(path) ? new FileInfo(path).Length : 0L,
+                ["sha256"] = ComputeSha256(path)
+            };
+
+        private static string ComputeSha256(string path)
+        {
+            if (!File.Exists(path)) return string.Empty;
+            using (var sha = SHA256.Create())
+            using (var fs = File.OpenRead(path))
+                return BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", string.Empty).ToLowerInvariant();
+        }
+
+        private static void AddWarn(List<Dictionary<string, object>> warnings, string source, string message) =>
+            warnings.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["source"] = source,
+                ["message"] = message
+            });
+
+        private static string CreateTempDir(string tag)
+        {
+            string d = Path.Combine(Path.GetTempPath(), $"bimplot_{tag}_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(d);
+            return d;
+        }
+
+        private static void CopyToDest(string src, string dest)
+        {
+            string dir = Path.GetDirectoryName(dest);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.Copy(src, dest, overwrite: true);
+        }
+
+        private static void SafeDeleteDir(string dir)
+        {
+            try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
+        }
+    }
+}

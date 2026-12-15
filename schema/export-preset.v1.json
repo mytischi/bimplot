@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://archplusplus.com/schemas/export-preset.v1.json",
+  "title": "bimplot Export Preset (export-preset.v1)",
+  "description": "Open YAML/JSON batch export preset shared between bimplot UI, bimplot CLI, bimpipe, and AI agents. Drop into %LOCALAPPDATA%\\bimplot\\presets\\ or <project>\\.bimplot\\presets\\ for instant hot-reload in the UI.",
+  "type": "object",
+  "required": ["schema", "id", "name"],
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "export-preset.v1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-_]*$",
+      "description": "Stable kebab-case identifier (matches filename stem)."
+    },
+    "name": {
+      "type": "string",
+      "description": "Human-readable preset display name in bimplot UI."
+    },
+    "scope": {
+      "type": "string",
+      "enum": ["sheets", "views", "schedules"],
+      "default": "sheets"
+    },
+    "formats": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["pdf", "dwg", "ifc", "png", "jpg", "tiff"]
+      },
+      "default": ["pdf", "dwg"]
+    },
+    "schedule_formats": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["xlsx", "csv", "txt", "md"]
+      },
+      "default": ["xlsx", "csv"]
+    },
+    "folder_by_format": {
+      "type": "boolean",
+      "default": true,
+      "description": "Organize output files into per-format subfolders (PDF/, DWG/, IFC/, XLSX/, ...)."
+    },
+    "zip": {
+      "type": "boolean",
+      "default": false,
+      "description": "Pack exported output into a sibling .zip archive."
+    },
+    "out_dir": {
+      "type": "string",
+      "default": "",
+      "description": "Optional default output directory."
+    },
+    "naming": {
+      "type": "object",
+      "properties": {
+        "template": {
+          "type": "string",
+          "default": "{Number}_{Name}",
+          "description": "Filename template supporting {Date}, {Section}, {Number}, {Name}, {Rev}."
+        },
+        "transliterate": {
+          "type": "boolean",
+          "default": false
+        },
+        "include_links": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "pdf": {
+      "type": "object",
+      "properties": {
+        "combine": { "type": "boolean", "default": true },
+        "combine_only": { "type": "boolean", "default": false },
+        "combine_by": { "type": "string", "default": "" },
+        "paper_mode": { "type": "string", "enum": ["auto", "manual"], "default": "auto" },
+        "paper_format": { "type": "string", "enum": ["A0", "A1", "A2", "A3", "A4"], "default": "A3" },
+        "orientation": { "type": "string", "enum": ["auto", "landscape", "portrait"], "default": "landscape" },
+        "zoom": { "type": "string", "enum": ["100", "fit"], "default": "100" },
+        "placement": { "type": "string", "enum": ["center", "offset"], "default": "center" },
+        "color": { "type": "string", "enum": ["color", "grayscale", "bw"], "default": "color" },
+        "vector": { "type": "boolean", "default": true },
+        "raster_dpi": { "type": "integer", "enum": [150, 300, 600], "default": 300 },
+        "hide_crop": { "type": "boolean", "default": true },
+        "hide_ref_planes": { "type": "boolean", "default": true },
+        "hide_scope_boxes": { "type": "boolean", "default": true },
+        "hide_unreferenced_tags": { "type": "boolean", "default": true }
+      }
+    },
+    "dwg": {
+      "type": "object",
+      "properties": {
+        "setup": { "type": "string", "default": "" },
+        "version": { "type": "string", "enum": ["2018", "2013", "2010", "2007"], "default": "2018" },
+        "coordinates": { "type": "string", "enum": ["shared", "internal"], "default": "shared" },
+        "merged_views": { "type": "boolean", "default": true },
+        "cleanup_pcp": { "type": "boolean", "default": true }
+      }
+    },
+    "ifc": {
+      "type": "object",
+      "properties": {
+        "version": { "type": "string", "enum": ["IFC4RV", "IFC4DTV", "IFC2x3CV2"], "default": "IFC4RV" },
+        "detail_level": { "type": "string", "enum": ["extra_low", "low", "medium", "high"], "default": "low" },
+        "coordinates": { "type": "string", "enum": ["shared", "project_base", "survey", "internal"], "default": "shared" },
+        "view": { "type": "string", "default": "" },
+        "phase": { "type": "string", "default": "" },
+        "space_boundaries": { "type": "integer", "enum": [0, 1, 2], "default": 0 },
+        "user_psets_file": { "type": "string", "default": "" },
+        "param_mapping_file": { "type": "string", "default": "" },
+        "class_mapping_file": { "type": "string", "default": "" },
+        "visible_only": { "type": "boolean", "default": true },
+        "export_rooms_in_3d": { "type": "boolean", "default": true },
+        "export_2d_elements": { "type": "boolean", "default": true },
+        "ifc_common_psets": { "type": "boolean", "default": true },
+        "include_site_elevation": { "type": "boolean", "default": true },
+        "store_ifc_guid": { "type": "boolean", "default": false },
+        "revit_psets": { "type": "boolean", "default": false },
+        "base_quantities": { "type": "boolean", "default": false }
+      }
+    },
+    "images": {
+      "type": "object",
+      "properties": {
+        "format": { "type": "string", "enum": ["png", "jpg", "tiff"], "default": "png" },
+        "width_px": { "type": "integer", "minimum": 320, "maximum": 15000, "default": 3840 },
+        "dpi": { "type": "integer", "enum": [150, 300, 600], "default": 300 }
+      }
+    },
+    "schedules": {
+      "type": "object",
+      "properties": {
+        "single_workbook": { "type": "boolean", "default": true },
+        "delimiter": { "type": "string", "enum": [";", ",", "\\t"], "default": ";" },
+        "encoding": { "type": "string", "enum": ["utf8-bom", "utf8", "cp1251"], "default": "utf8-bom" },
+        "include_title": { "type": "boolean", "default": true },
+        "include_headers": { "type": "boolean", "default": true },
+        "include_totals": { "type": "boolean", "default": true }
+      }
+    }
+  }
+}

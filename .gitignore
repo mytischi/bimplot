@@ -1,0 +1,10 @@
+node_modules/
+dist/
+release-dist/
+src-tauri/target/
+src-tauri/gen/
+revit-bridge/bin/
+revit-bridge/obj/
+*.user
+.DS_Store
+Thumbs.db

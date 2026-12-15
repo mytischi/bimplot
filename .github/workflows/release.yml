@@ -1,0 +1,133 @@
+name: Release bimplot (Windows x64)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & publish (e.g. v0.1.0; defaults to src-tauri/Cargo.toml version)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bimplot-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Verify & Publish Windows x64 Release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate release version
+        id: ver
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content src-tauri/Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not parse version from src-tauri/Cargo.toml"
+          }
+          $cargoVer = $Matches[1].Trim()
+          if ("${{ github.event_name }}" -eq "push") {
+            $tag = "${{ github.ref_name }}"
+          } elseif ("${{ inputs.tag }}" -ne "") {
+            $tag = "${{ inputs.tag }}".Trim()
+          } else {
+            $tag = "v$cargoVer"
+          }
+          if (-not $tag.StartsWith("v")) { $tag = "v$tag" }
+          $ver = $tag.Substring(1)
+          if ($ver -ne $cargoVer) {
+            throw "Tag '$tag' ($ver) does not match src-tauri/Cargo.toml version ($cargoVer)."
+          }
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Build Geist frontend
+        run: |
+          npm ci
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Rust clippy, tests & release binaries
+        run: |
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --features custom-protocol -- -D warnings
+          cargo test --manifest-path src-tauri/Cargo.toml --features custom-protocol
+          cargo build --release --features custom-protocol --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Revit Bridge (net48 + net8.0-windows via NuGet API)
+        run: dotnet build revit-bridge/Bimplot.RevitBridge.csproj -c Release -p:UseNuGetRevitApi=true -p:Version=${{ steps.ver.outputs.version }}
+
+      - name: Package Windows x64 ZIP + SHA-256
+        shell: pwsh
+        run: |
+          .\scripts\pack-release.ps1 -Version "${{ steps.ver.outputs.version }}" -SkipBuild
+          Get-ChildItem release-dist | Format-Table Name, Length
+
+      - name: Smoke-test offline self-update in isolated sandbox
+        shell: pwsh
+        run: |
+          $sandbox = Join-Path $env:RUNNER_TEMP "bimplot_release_sandbox"
+          $out = & .\src-tauri\target\release\bimplot-cli.exe update `
+            --from release-dist\bimplot-windows-x64.zip `
+            --install-dir $sandbox `
+            --skip-revit --json
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { throw "Sandbox self-update failed ($LASTEXITCODE)" }
+          $parsed = $out | ConvertFrom-Json
+          if (-not $parsed.ok -or -not $parsed.sha256_verified) { throw "Self-update JSON check failed" }
+          $ver = & (Join-Path $sandbox "bimplot.com") --version
+          Write-Host "Installed sandbox version: $ver"
+          if ($ver -notmatch [regex]::Escape("${{ steps.ver.outputs.version }}")) {
+            throw "Sandbox version mismatch: $ver"
+          }
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $ver = "${{ steps.ver.outputs.version }}"
+          $assets = @(
+            "release-dist/bimplot-windows-x64.zip",
+            "release-dist/bimplot-windows-x64.zip.sha256",
+            "release-dist/bimplot-v$ver-windows-x64.zip",
+            "release-dist/bimplot-v$ver-windows-x64.zip.sha256"
+          )
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            $notes = @(
+              "## bimplot $tag (Windows x64)",
+              "",
+              "Fast, standalone Tauri 2 batch exporter & UNIX CLI for Autodesk Revit 2024–2026 by `{arch++}`.",
+              "",
+              "### One-line install (PowerShell)",
+              '```powershell',
+              "irm https://raw.githubusercontent.com/mytischi/bimplot/main/install.ps1 | iex",
+              '```',
+              "",
+              "Includes `bimplot.exe` (Geist Zen GUI), `bimplot.com` (synchronous CLI + pure-Rust XLSX/CSV/TXT/MD schedules), `Bimplot.RevitBridge.dll` (`net48` + `net8.0-windows`), and `schema/export-preset.v1.json`."
+            ) -join "`n"
+            gh release create $tag @assets --title "bimplot $tag" --notes $notes --generate-notes
+          }
