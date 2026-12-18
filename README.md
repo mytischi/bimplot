@@ -30,7 +30,7 @@ bimplot list --target 2026 --json
 bimplot presets --json
 
 # Dry-run plan or execute headless batch export from an open YAML preset
-bimplot export --target 2026 --profile cd-issue --out D:\BIM\OUT\2026-12-15 --plan --json
+bimplot export --target 2026 --profile default --out D:\BIM\OUT\2026-12-15 --plan --json
 bimplot export --target 2026 --profile D:\Project\.bimplot\presets\custom.yaml --ids 869612,779980 --out D:\BIM\OUT\2026-12-15
 
 # Check or apply self-updates (GUI + CLI + Revit Bridge with SHA-256 verification)

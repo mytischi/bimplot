@@ -18,8 +18,8 @@ export const isTauri = (): boolean =>
 export function makeDefaultPreset(): ExportPreset {
   return {
     schema: "export-preset.v1",
-    id: "cd-issue",
-    name: "Выдача ПД",
+    id: "default",
+    name: "Default",
     scope: "sheets",
     formats: ["pdf", "dwg"],
     schedule_formats: ["xlsx", "csv"],
@@ -271,15 +271,15 @@ export async function windowStartDragging(): Promise<void> {
 }
 
 export async function getAppVersion(): Promise<string> {
-  if (!isTauri()) return "0.1.1";
+  if (!isTauri()) return "0.1.2";
   return invoke<string>("get_app_version");
 }
 
 export async function checkUpdate(force: boolean): Promise<UpdateCheckStatus> {
   if (!isTauri()) {
     return {
-      current_version: "0.1.1",
-      latest_version: "0.1.1",
+      current_version: "0.1.2",
+      latest_version: "0.1.2",
       update_available: false,
       from_cache: false,
       revit_pending: [],

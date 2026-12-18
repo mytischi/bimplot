@@ -31,8 +31,8 @@ impl Default for ExportPreset {
     fn default() -> Self {
         Self {
             schema: "export-preset.v1".to_string(),
-            id: "cd-issue".to_string(),
-            name: "Выдача ПД".to_string(),
+            id: "default".to_string(),
+            name: "Default".to_string(),
             scope: "sheets".to_string(),
             formats: vec!["pdf".into(), "dwg".into()],
             schedule_formats: vec!["xlsx".into(), "csv".into()],
@@ -257,23 +257,8 @@ pub fn ensure_default_presets() {
         return;
     }
 
-    let pd = ExportPreset::default();
-    let _ = write_preset_to_path(&pd, &dir.join("cd-issue.yaml"));
-
-    let review = ExportPreset {
-        id: "review-pdf".to_string(),
-        name: "На проверку · PDF".to_string(),
-        formats: vec!["pdf".into()],
-        folder_by_format: false,
-        zip: false,
-        pdf: PdfSettings {
-            combine: true,
-            combine_only: true,
-            ..PdfSettings::default()
-        },
-        ..ExportPreset::default()
-    };
-    let _ = write_preset_to_path(&review, &dir.join("review-pdf.yaml"));
+    let default_preset = ExportPreset::default();
+    let _ = write_preset_to_path(&default_preset, &dir.join("default.yaml"));
 }
 
 pub fn list_presets(doc_path: Option<&str>) -> Vec<ExportPreset> {

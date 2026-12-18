@@ -167,7 +167,7 @@ export default function App() {
   const [saveFlash, setSaveFlash] = useState(false);
 
   // Self-update state
-  const [appVersion, setAppVersion] = useState<string>("0.1.1");
+  const [appVersion, setAppVersion] = useState<string>("0.1.2");
   const [updatePhase, setUpdatePhase] = useState<
     "idle" | "checking" | "available" | "installing" | "restart"
   >("idle");

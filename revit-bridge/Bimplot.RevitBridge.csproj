@@ -9,7 +9,7 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
     <AppendTargetFrameworkToOutputPath>true</AppendTargetFrameworkToOutputPath>
-    <Version>0.1.1</Version>
+    <Version>0.1.2</Version>
     <UseNuGetRevitApi Condition="'$(UseNuGetRevitApi)' == ''">false</UseNuGetRevitApi>
     <Revit2024Dir Condition="'$(Revit2024Dir)' == ''">C:\Program Files\Autodesk\Revit 2024</Revit2024Dir>
     <Revit2025Dir Condition="'$(Revit2025Dir)' == ''">C:\Program Files\Autodesk\Revit 2025</Revit2025Dir>
