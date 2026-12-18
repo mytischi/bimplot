@@ -105,7 +105,7 @@ namespace Bimplot.RevitBridge
 
                     case "export_catalog":
                     {
-                        int timeoutMs = JsonCodec.GetInt(p, "timeout_ms", 20000);
+                        int timeoutMs = JsonCodec.GetInt(p, "timeout_ms", 45000);
                         var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
                         {
                             var doc = uiapp.ActiveUIDocument?.Document;

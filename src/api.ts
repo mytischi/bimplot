@@ -148,6 +148,11 @@ export async function getPresets(docPath?: string | null): Promise<ExportPreset[
   return invoke<ExportPreset[]>("get_presets", { docPath: docPath ?? null });
 }
 
+export async function getPresetDirs(docPath?: string | null): Promise<string[]> {
+  if (!isTauri()) return [];
+  return invoke<string[]>("get_preset_dirs", { docPath: docPath ?? null });
+}
+
 export async function savePreset(preset: ExportPreset): Promise<ExportPreset> {
   if (!isTauri()) return preset;
   return invoke<ExportPreset>("save_preset", { preset });
@@ -266,15 +271,15 @@ export async function windowStartDragging(): Promise<void> {
 }
 
 export async function getAppVersion(): Promise<string> {
-  if (!isTauri()) return "0.1.0";
+  if (!isTauri()) return "0.1.1";
   return invoke<string>("get_app_version");
 }
 
 export async function checkUpdate(force: boolean): Promise<UpdateCheckStatus> {
   if (!isTauri()) {
     return {
-      current_version: "0.1.0",
-      latest_version: "0.1.0",
+      current_version: "0.1.1",
+      latest_version: "0.1.1",
       update_available: false,
       from_cache: false,
       revit_pending: [],

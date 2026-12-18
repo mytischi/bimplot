@@ -110,57 +110,6 @@ select {
   white-space: nowrap;
 }
 
-.ver-btn {
-  appearance: none;
-  border: 1px solid transparent;
-  background: transparent;
-  padding: 1.5px 5px;
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  font-family: var(--w-mono);
-  font-size: 10.5px;
-  color: var(--w-muted);
-  cursor: pointer;
-  white-space: nowrap;
-  transition: color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
-}
-
-.ver-btn:hover:not(:disabled) {
-  color: var(--w-accent);
-}
-
-.ver-btn:disabled {
-  opacity: 0.65;
-  cursor: default;
-}
-
-.ver-btn.has-update {
-  border-color: var(--w-border-hi);
-  background: var(--w-surface);
-  color: var(--w-ink);
-  padding: 2px 7px;
-}
-
-.ver-btn.has-update:hover:not(:disabled) {
-  border-color: var(--w-accent);
-  color: var(--w-accent);
-}
-
-.ver-btn.ready-restart {
-  border-color: var(--w-ink);
-  background: var(--w-ink);
-  color: var(--w-bg);
-  padding: 2px 8px;
-  font-weight: 500;
-}
-
-.ver-btn.ready-restart:hover:not(:disabled) {
-  border-color: var(--w-accent);
-  background: var(--w-accent);
-  color: #fff;
-}
-
 .doc-name {
   font-family: var(--w-mono);
   font-size: 11px;
@@ -229,6 +178,21 @@ select {
   color: var(--w-accent);
 }
 
+.settings-btn {
+  position: relative;
+  padding: 4px;
+}
+
+.settings-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--w-accent);
+}
+
 .chev {
   width: 11px;
   height: 11px;
@@ -256,6 +220,55 @@ select {
 
 .dd-menu.compact {
   min-width: 128px;
+}
+
+.dd-menu.settings-menu {
+  min-width: 204px;
+}
+
+.dd-sec-label {
+  padding: 4px 12px 2px;
+  font-size: 11px;
+  color: var(--w-muted);
+  user-select: none;
+}
+
+.dd-sec-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 12px 2px;
+}
+
+.dd-sec-row .dd-sec-label {
+  padding: 0;
+}
+
+.dd-ver {
+  font-family: var(--w-mono);
+  font-size: 10.5px;
+  color: var(--w-muted);
+}
+
+.dd-item:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.dd-item:disabled:hover {
+  color: var(--w-ink);
+  background: transparent;
+}
+
+.dd-item.dd-upd-avail {
+  color: var(--w-ink);
+  font-weight: 500;
+}
+
+.dd-item.dd-upd-ready {
+  color: var(--w-accent);
+  font-weight: 500;
 }
 
 .dd-item {

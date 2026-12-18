@@ -14,6 +14,7 @@ import {
   RotateCw,
   Save,
   Search,
+  Settings,
   Share2,
   SlidersHorizontal,
   Sun,
@@ -26,6 +27,7 @@ import {
   getCatalog,
   getDefaultOutDir,
   getInitialTarget,
+  getPresetDirs,
   getPresets,
   importPresetFile,
   installUpdate,
@@ -151,6 +153,7 @@ export default function App() {
 
   // UI chrome state
   const [langMenuOpen, setLangMenuOpen] = useState(false);
+  const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const [targetMenuOpen, setTargetMenuOpen] = useState(false);
   const [presetMenuOpen, setPresetMenuOpen] = useState(false);
   const [newPresetRowOpen, setNewPresetRowOpen] = useState(false);
@@ -164,7 +167,7 @@ export default function App() {
   const [saveFlash, setSaveFlash] = useState(false);
 
   // Self-update state
-  const [appVersion, setAppVersion] = useState<string>("0.1.0");
+  const [appVersion, setAppVersion] = useState<string>("0.1.1");
   const [updatePhase, setUpdatePhase] = useState<
     "idle" | "checking" | "available" | "installing" | "restart"
   >("idle");
@@ -191,6 +194,7 @@ export default function App() {
       const el = e.target as HTMLElement | null;
       if (!el?.closest(".dd-wrap")) {
         setLangMenuOpen(false);
+        setSettingsMenuOpen(false);
         setTargetMenuOpen(false);
         setPresetMenuOpen(false);
         setNewPresetRowOpen(false);
@@ -199,6 +203,7 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setLangMenuOpen(false);
+        setSettingsMenuOpen(false);
         setTargetMenuOpen(false);
         setPresetMenuOpen(false);
         setNewPresetRowOpen(false);
@@ -717,6 +722,18 @@ export default function App() {
     }
   };
 
+  const handleOpenPresetsFolder = async () => {
+    setSettingsMenuOpen(false);
+    try {
+      const dirs = await getPresetDirs(catalog?.path);
+      if (dirs.length > 0) {
+        await openOutputFolder(dirs[0]);
+      }
+    } catch (err) {
+      setNotice({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
   const handleTitlebarMouseDown = (e: React.MouseEvent<HTMLElement>) => {
     if (e.button !== 0) return;
     const el = e.target as HTMLElement;
@@ -776,42 +793,6 @@ export default function App() {
         <div className="tb-left">
           <span className="brand">{"{arch++}"}</span>
           <span className="win-title">{t(lang, "win.title")}</span>
-          {updatePhase === "restart" ? (
-            <button
-              type="button"
-              className="ver-btn ready-restart"
-              title={t(lang, "upd.restart_tip")}
-              onClick={() => void handleRestartAfterUpdate()}
-            >
-              <RotateCw size={10.5} strokeWidth={1.8} />
-              <span>{t(lang, "upd.restart")}</span>
-            </button>
-          ) : updatePhase === "available" && latestVersion ? (
-            <button
-              type="button"
-              className="ver-btn has-update"
-              title={t(lang, "upd.available_tip", { ver: latestVersion })}
-              onClick={() => void handleInstallUpdate()}
-            >
-              <ArrowUp size={10.5} strokeWidth={1.8} />
-              <span>v{latestVersion}</span>
-            </button>
-          ) : updatePhase === "installing" ? (
-            <button type="button" className="ver-btn has-update" disabled>
-              <RefreshCw size={10} strokeWidth={1.8} className="spin" />
-              <span>{t(lang, "upd.updating")}</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="ver-btn"
-              title={t(lang, "upd.check_tip")}
-              disabled={updatePhase === "checking"}
-              onClick={() => void handleCheckUpdateManual()}
-            >
-              {updatePhase === "checking" ? t(lang, "upd.checking") : `v${appVersion}`}
-            </button>
-          )}
         </div>
 
         <div className="tb-right">
@@ -877,7 +858,10 @@ export default function App() {
               type="button"
               className="util-btn"
               title={t(lang, "title.lang")}
-              onClick={() => setLangMenuOpen((o) => !o)}
+              onClick={() => {
+                setSettingsMenuOpen(false);
+                setLangMenuOpen((o) => !o);
+              }}
             >
               <svg
                 width="14"
@@ -931,6 +915,103 @@ export default function App() {
           >
             {theme === "dark" ? <Sun size={14} strokeWidth={1.6} /> : <Moon size={14} strokeWidth={1.6} />}
           </button>
+
+          {/* Settings & Updates Menu */}
+          <div className={`dd-wrap ${settingsMenuOpen ? "open" : ""}`}>
+            <button
+              type="button"
+              className="util-btn settings-btn"
+              title={t(lang, "title.settings")}
+              aria-label={t(lang, "title.settings")}
+              onClick={() => {
+                setLangMenuOpen(false);
+                setSettingsMenuOpen((o) => !o);
+              }}
+            >
+              <Settings size={14} strokeWidth={1.6} />
+              {(updatePhase === "available" || updatePhase === "restart") && (
+                <span className="settings-dot" aria-hidden="true" />
+              )}
+            </button>
+            {settingsMenuOpen && (
+              <div className="dd-menu settings-menu">
+                <button
+                  type="button"
+                  className="dd-item"
+                  onClick={() => void handleOpenPresetsFolder()}
+                >
+                  <span className="dd-item-left">
+                    <FolderOpen size={12.5} strokeWidth={1.6} />
+                    <span>{t(lang, "menu.presets_folder")}</span>
+                  </span>
+                </button>
+
+                <div className="dd-sep" />
+
+                <div className="dd-sec-row">
+                  <span className="dd-sec-label">{t(lang, "menu.updates")}</span>
+                  <span className="dd-ver">v{appVersion}</span>
+                </div>
+
+                {updatePhase === "restart" ? (
+                  <button
+                    type="button"
+                    className="dd-item dd-upd-ready"
+                    title={t(lang, "upd.restart_tip")}
+                    onClick={() => {
+                      setSettingsMenuOpen(false);
+                      void handleRestartAfterUpdate();
+                    }}
+                  >
+                    <span className="dd-item-left">
+                      <RotateCw size={12.5} strokeWidth={1.7} />
+                      <span>{t(lang, "upd.restart")}</span>
+                    </span>
+                    {latestVersion && <span className="dd-tag">v{latestVersion}</span>}
+                  </button>
+                ) : updatePhase === "available" && latestVersion ? (
+                  <button
+                    type="button"
+                    className="dd-item dd-upd-avail"
+                    title={t(lang, "upd.available_tip", { ver: latestVersion })}
+                    onClick={() => void handleInstallUpdate()}
+                  >
+                    <span className="dd-item-left">
+                      <ArrowUp size={12.5} strokeWidth={1.8} />
+                      <span>{t(lang, "upd.install_ver", { ver: latestVersion })}</span>
+                    </span>
+                  </button>
+                ) : updatePhase === "installing" ? (
+                  <button type="button" className="dd-item" disabled>
+                    <span className="dd-item-left">
+                      <RefreshCw size={12.5} strokeWidth={1.7} className="spin" />
+                      <span>{t(lang, "upd.updating")}</span>
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="dd-item"
+                    disabled={updatePhase === "checking"}
+                    onClick={() => void handleCheckUpdateManual()}
+                  >
+                    <span className="dd-item-left">
+                      <RefreshCw
+                        size={12.5}
+                        strokeWidth={1.6}
+                        className={updatePhase === "checking" ? "spin" : ""}
+                      />
+                      <span>
+                        {updatePhase === "checking"
+                          ? t(lang, "upd.checking")
+                          : t(lang, "upd.check_tip")}
+                      </span>
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
 
           <span className="tb-div" />
 
@@ -1103,7 +1184,7 @@ export default function App() {
           <div className="empty-state">{t(lang, "empty.loading")}</div>
         ) : !catalog ? (
           <div className="empty-state">
-            <span>{t(lang, "empty.no_revit")}</span>
+            <span>{connError ? t(lang, "empty.catalog_err") : t(lang, "empty.no_revit")}</span>
             <button
               type="button"
               className="mini-action"

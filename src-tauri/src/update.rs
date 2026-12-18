@@ -795,14 +795,17 @@ pub fn install_update(args: &UpdateArgs) -> Result<UpdateInstallResult, String> 
             update_revit_bridges(&bundle_root)
         };
 
-        // Refresh update check cache so UI immediately reflects installed version
-        write_cache(&UpdateCheckCache {
-            repo,
-            checked_at_unix: now_unix_secs(),
-            latest_version: installed_ver.clone(),
-            tag_name: format!("v{}", installed_ver),
-            release_url: String::new(),
-        });
+        // Refresh global update check cache only for real online installs into the default install dir
+        // (avoids polluting %LOCALAPPDATA%\bimplot\update-check.json during sandbox tests or offline --from runs)
+        if args.install_dir.is_none() && args.from.is_none() {
+            write_cache(&UpdateCheckCache {
+                repo,
+                checked_at_unix: now_unix_secs(),
+                latest_version: installed_ver.clone(),
+                tag_name: format!("v{}", installed_ver),
+                release_url: String::new(),
+            });
+        }
 
         Ok(UpdateInstallResult {
             ok: true,

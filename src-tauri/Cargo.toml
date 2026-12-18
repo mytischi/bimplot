@@ -1,6 +1,6 @@
 [package]
 name = "bimplot"
-version = "0.1.0"
+version = "0.1.1"
 description = "Fast, zen Tauri 2 batch exporter and UNIX CLI for Autodesk Revit ({arch++})."
 edition = "2021"
 license = "MIT"

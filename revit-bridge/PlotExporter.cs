@@ -59,7 +59,7 @@ namespace Bimplot.RevitBridge
             if (doc == null)
                 throw new InvalidOperationException("No active Revit document is open.");
 
-            int limit = JsonCodec.GetInt(paramObj, "limit", 500);
+            int limit = JsonCodec.GetInt(paramObj, "limit", 2000);
             bool includeLinks = JsonCodec.GetBool(paramObj, "include_links", false);
 
             var projInfo = new Dictionary<string, object>(StringComparer.Ordinal);
@@ -144,6 +144,8 @@ namespace Bimplot.RevitBridge
             List<string> views3d,
             List<object> schedules)
         {
+            var titleBlocksBySheet = CollectTitleBlocksBySheet(doc);
+
             var allSheets = new FilteredElementCollector(doc)
                 .OfClass(typeof(ViewSheet))
                 .Cast<ViewSheet>()
@@ -154,7 +156,7 @@ namespace Bimplot.RevitBridge
             foreach (var sh in allSheets)
             {
                 if (sheets.Count >= limit) break;
-                var cand = BuildCandidate(doc, sh, linkName);
+                var cand = BuildCandidate(doc, sh, linkName, titleBlocksBySheet);
                 sheets.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["id"] = sh.Id.Value,
@@ -182,19 +184,6 @@ namespace Bimplot.RevitBridge
                 {
                     if (schedules.Count < limit)
                     {
-                        int rows = 0;
-                        int cols = 0;
-                        try
-                        {
-                            var body = vs.GetTableData()?.GetSectionData(SectionType.Body);
-                            if (body != null)
-                            {
-                                rows = Math.Max(0, body.NumberOfRows);
-                                cols = Math.Max(0, body.NumberOfColumns);
-                            }
-                        }
-                        catch { }
-
                         string catName = string.Empty;
                         try
                         {
@@ -208,8 +197,8 @@ namespace Bimplot.RevitBridge
                             ["id"] = vs.Id.Value,
                             ["name"] = vs.Name ?? string.Empty,
                             ["category"] = catName,
-                            ["rows"] = rows,
-                            ["cols"] = cols,
+                            ["rows"] = 0,
+                            ["cols"] = 0,
                             ["link"] = linkName ?? string.Empty
                         });
                     }
@@ -922,6 +911,9 @@ namespace Bimplot.RevitBridge
                 }
             }
 
+            Dictionary<long, FamilyInstance> titleBlocksBySheet =
+                (kind == "sheets" || kind == "all") ? CollectTitleBlocksBySheet(doc) : null;
+
             foreach (View v in new FilteredElementCollector(doc).OfClass(typeof(View)).Cast<View>())
             {
                 if (v == null || v.IsTemplate) continue;
@@ -932,11 +924,39 @@ namespace Bimplot.RevitBridge
                 if (kind == "schedules" && !isSched) continue;
                 if (setIds != null && !setIds.Contains(v.Id.Value)) continue;
                 if (explicitIds.Count > 0 && !explicitIds.Contains(v.Id.Value)) continue;
-                target.Add(BuildCandidate(doc, v, linkName));
+                target.Add(BuildCandidate(doc, v, linkName, titleBlocksBySheet));
             }
         }
 
-        private static CandidateItem BuildCandidate(Document doc, View view, string linkName)
+        /// <summary>
+        /// Collects TitleBlock instances once at the document level using OwnerViewId.
+        /// Avoids view-scoped FilteredElementCollector(doc, sheet.Id), which forces Revit
+        /// to regenerate graphics (generating greps) for every sheet and its viewports.
+        /// </summary>
+        private static Dictionary<long, FamilyInstance> CollectTitleBlocksBySheet(Document doc)
+        {
+            var map = new Dictionary<long, FamilyInstance>();
+            foreach (FamilyInstance tb in new FilteredElementCollector(doc)
+                .OfCategory(BuiltInCategory.OST_TitleBlocks)
+                .OfClass(typeof(FamilyInstance))
+                .WhereElementIsNotElementType())
+            {
+                var ownerId = tb.OwnerViewId;
+                if (ownerId != null && ownerId != ElementId.InvalidElementId)
+                {
+                    long key = ownerId.Value;
+                    if (!map.ContainsKey(key))
+                        map[key] = tb;
+                }
+            }
+            return map;
+        }
+
+        private static CandidateItem BuildCandidate(
+            Document doc,
+            View view,
+            string linkName,
+            Dictionary<long, FamilyInstance> titleBlocksBySheet)
         {
             var cand = new CandidateItem
             {
@@ -948,11 +968,9 @@ namespace Bimplot.RevitBridge
             };
             if (view is ViewSheet sh)
             {
-                var tb = new FilteredElementCollector(doc, sh.Id)
-                    .OfCategory(BuiltInCategory.OST_TitleBlocks)
-                    .OfClass(typeof(FamilyInstance))
-                    .Cast<FamilyInstance>()
-                    .FirstOrDefault();
+                FamilyInstance tb = null;
+                if (titleBlocksBySheet != null)
+                    titleBlocksBySheet.TryGetValue(sh.Id.Value, out tb);
                 cand.TitleBlock = tb;
                 if (tb != null)
                 {

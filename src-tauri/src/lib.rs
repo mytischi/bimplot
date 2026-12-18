@@ -30,20 +30,30 @@ fn get_initial_target(state: State<'_, AppState>) -> Option<String> {
 }
 
 #[tauri::command]
-fn list_targets() -> Vec<LiveTarget> {
-    probe_targets()
+async fn list_targets() -> Vec<LiveTarget> {
+    tauri::async_runtime::spawn_blocking(probe_targets)
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-fn get_catalog(target: Option<String>, include_links: Option<bool>) -> Result<Value, String> {
-    let t = resolve_target(target.as_deref())?;
-    let resp = call_pipe(
-        &t.meta.pipe_name,
-        "export_catalog",
-        json!({ "limit": 500, "include_links": include_links.unwrap_or(false) }),
-        20000,
-    )?;
-    Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+async fn get_catalog(target: Option<String>, include_links: Option<bool>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let t = resolve_target(target.as_deref())?;
+        let resp = call_pipe(
+            &t.meta.pipe_name,
+            "export_catalog",
+            json!({
+                "limit": 2000,
+                "include_links": include_links.unwrap_or(false),
+                "timeout_ms": 45000
+            }),
+            45000,
+        )?;
+        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -116,61 +126,69 @@ fn export_preset_file(preset: ExportPreset, path: String) -> Result<(), String> 
 }
 
 #[tauri::command]
-fn run_batch_export(
+async fn run_batch_export(
     target: Option<String>,
     preset: ExportPreset,
     out_dir: String,
     selected_ids: Vec<i64>,
 ) -> Result<Value, String> {
-    let t = resolve_target(target.as_deref())?;
-    let params = preset_to_rpc_params(&preset, &out_dir, &selected_ids, false);
-    let resp = call_pipe(&t.meta.pipe_name, "batch_export", params, 600000)?;
-    Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+    tauri::async_runtime::spawn_blocking(move || {
+        let t = resolve_target(target.as_deref())?;
+        let params = preset_to_rpc_params(&preset, &out_dir, &selected_ids, false);
+        let resp = call_pipe(&t.meta.pipe_name, "batch_export", params, 600000)?;
+        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn run_schedules_export(
+async fn run_schedules_export(
     target: Option<String>,
     preset: ExportPreset,
     out_dir: String,
     selected_ids: Vec<i64>,
 ) -> Result<ScheduleExportResult, String> {
-    let t = resolve_target(target.as_deref())?;
-    let resp = match call_pipe(
-        &t.meta.pipe_name,
-        "export_schedules_data",
-        json!({ "ids": selected_ids }),
-        60000,
-    ) {
-        Ok(r) => r,
-        Err(err) => {
-            if t.source_bridge == "bimpipe"
-                && (err.to_lowercase().contains("unknown")
-                    || err.to_lowercase().contains("method")
-                    || err.to_lowercase().contains("not found"))
-            {
-                return Err(
-                    "Connected to bimpipe daemon without schedule table API. Install & restart Revit with Bimplot.RevitBridge to export native XLSX / CSV / TXT / MD schedules."
-                        .to_string(),
-                );
+    tauri::async_runtime::spawn_blocking(move || {
+        let t = resolve_target(target.as_deref())?;
+        let resp = match call_pipe(
+            &t.meta.pipe_name,
+            "export_schedules_data",
+            json!({ "ids": selected_ids }),
+            60000,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                if t.source_bridge == "bimpipe"
+                    && (err.to_lowercase().contains("unknown")
+                        || err.to_lowercase().contains("method")
+                        || err.to_lowercase().contains("not found"))
+                {
+                    return Err(
+                        "Connected to bimpipe daemon without schedule table API. Install & restart Revit with Bimplot.RevitBridge to export native XLSX / CSV / TXT / MD schedules."
+                            .to_string(),
+                    );
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
-    };
-    let scheds_val = resp
-        .pointer("/result/schedules")
-        .cloned()
-        .unwrap_or(Value::Array(Vec::new()));
-    let tables: Vec<ScheduleTable> = serde_json::from_value(scheds_val)
-        .map_err(|e| format!("Failed parsing schedule data from Revit: {}", e))?;
-    export_schedules(
-        &tables,
-        &preset.schedule_formats,
-        &preset.schedules,
-        Path::new(&out_dir),
-        preset.folder_by_format,
-        preset.zip,
-    )
+        };
+        let scheds_val = resp
+            .pointer("/result/schedules")
+            .cloned()
+            .unwrap_or(Value::Array(Vec::new()));
+        let tables: Vec<ScheduleTable> = serde_json::from_value(scheds_val)
+            .map_err(|e| format!("Failed parsing schedule data from Revit: {}", e))?;
+        export_schedules(
+            &tables,
+            &preset.schedule_formats,
+            &preset.schedules,
+            Path::new(&out_dir),
+            preset.folder_by_format,
+            preset.zip,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

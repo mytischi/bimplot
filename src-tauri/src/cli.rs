@@ -135,8 +135,8 @@ fn run_cli(cli: &Cli) -> Result<(), String> {
             let resp = pipe::call_pipe(
                 &target.meta.pipe_name,
                 "export_catalog",
-                json!({ "limit": 500, "include_links": include_links }),
-                20000,
+                json!({ "limit": 2000, "include_links": include_links, "timeout_ms": 45000 }),
+                45000,
             )?;
             let res = resp.get("result").cloned().unwrap_or(Value::Null);
             if cli.json {

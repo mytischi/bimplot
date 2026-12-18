@@ -8,6 +8,9 @@ const RU: Record<string, string> = {
   "title.close": "Закрыть",
   "title.theme": "Переключить тему",
   "title.lang": "Язык / Language",
+  "title.settings": "Настройки и обновления",
+  "menu.presets_folder": "Папка пресетов",
+  "menu.updates": "Обновление",
 
   "tab.sheets": "Листы",
   "tab.views": "Виды",
@@ -126,6 +129,7 @@ const RU: Record<string, string> = {
   "action.exporting": "Экспорт...",
 
   "empty.no_revit": "Revit не найден. Откройте проект в Revit 2024–2026 с установленным Bimplot.RevitBridge (или bimpipe) и нажмите «Обновить».",
+  "empty.catalog_err": "Revit подключён, но не удалось загрузить каталог (возможно, открыто диалоговое окно или идёт операция). Закройте диалог в Revit и нажмите «Обновить».",
   "empty.no_items": "Нет элементов по текущему фильтру.",
   "empty.loading": "Загрузка каталога из Revit...",
 
@@ -142,6 +146,7 @@ const RU: Record<string, string> = {
   "upd.checking": "Проверка...",
   "upd.up_to_date": "v{ver} · актуальная версия",
   "upd.available_tip": "Доступно обновление v{ver} — нажмите, чтобы установить",
+  "upd.install_ver": "Обновить до v{ver}",
   "upd.updating": "Обновление...",
   "upd.restart": "Перезапустить",
   "upd.restart_tip": "Перезапустить bimplot на новой версии",
@@ -158,6 +163,9 @@ const EN: Record<string, string> = {
   "title.close": "Close",
   "title.theme": "Switch theme",
   "title.lang": "Language / Язык",
+  "title.settings": "Settings & updates",
+  "menu.presets_folder": "Presets folder",
+  "menu.updates": "Updates",
 
   "tab.sheets": "Sheets",
   "tab.views": "Views",
@@ -276,6 +284,7 @@ const EN: Record<string, string> = {
   "action.exporting": "Exporting...",
 
   "empty.no_revit": "No running Revit instance found. Open a model in Revit 2024–2026 with Bimplot.RevitBridge (or bimpipe) installed and click Refresh.",
+  "empty.catalog_err": "Revit is connected, but loading the catalog failed (Revit may be busy or showing a modal dialog). Dismiss any dialog in Revit and click Refresh.",
   "empty.no_items": "No items match the current filter.",
   "empty.loading": "Loading catalog from Revit...",
 
@@ -292,6 +301,7 @@ const EN: Record<string, string> = {
   "upd.checking": "Checking...",
   "upd.up_to_date": "v{ver} · up to date",
   "upd.available_tip": "Update v{ver} available — click to install",
+  "upd.install_ver": "Update to v{ver}",
   "upd.updating": "Updating...",
   "upd.restart": "Restart",
   "upd.restart_tip": "Restart bimplot on the updated version",

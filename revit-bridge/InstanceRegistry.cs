@@ -141,6 +141,9 @@ namespace Bimplot.RevitBridge
                 {
                     if (File.Exists(_instanceFile))
                         File.Delete(_instanceFile);
+                    var tmp = _instanceFile + ".tmp";
+                    if (File.Exists(tmp))
+                        File.Delete(tmp);
                 }
             }
             catch { }
