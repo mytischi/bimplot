@@ -128,7 +128,7 @@ const RU: Record<string, string> = {
   "action.export": "Экспортировать",
   "action.exporting": "Экспорт...",
 
-  "empty.no_revit": "Revit не найден. Откройте проект в Revit 2024–2026 с установленным Bimplot.RevitBridge (или bimpipe) и нажмите «Обновить».",
+  "empty.no_revit": "Revit не найден. Откройте проект в Revit 2024–2026 с установленным Bimplot.RevitBridge (или bimmux) и нажмите «Обновить».",
   "empty.catalog_err": "Revit подключён, но не удалось загрузить каталог (возможно, открыто диалоговое окно или идёт операция). Закройте диалог в Revit и нажмите «Обновить».",
   "empty.no_items": "Нет элементов по текущему фильтру.",
   "empty.loading": "Загрузка каталога из Revit...",
@@ -283,7 +283,7 @@ const EN: Record<string, string> = {
   "action.export": "Export",
   "action.exporting": "Exporting...",
 
-  "empty.no_revit": "No running Revit instance found. Open a model in Revit 2024–2026 with Bimplot.RevitBridge (or bimpipe) installed and click Refresh.",
+  "empty.no_revit": "No running Revit instance found. Open a model in Revit 2024–2026 with Bimplot.RevitBridge (or bimmux) installed and click Refresh.",
   "empty.catalog_err": "Revit is connected, but loading the catalog failed (Revit may be busy or showing a modal dialog). Dismiss any dialog in Revit and click Refresh.",
   "empty.no_items": "No items match the current filter.",
   "empty.loading": "Loading catalog from Revit...",

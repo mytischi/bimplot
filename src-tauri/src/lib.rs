@@ -159,13 +159,13 @@ async fn run_schedules_export(
         ) {
             Ok(r) => r,
             Err(err) => {
-                if t.source_bridge == "bimpipe"
+                if (t.source_bridge == "bimmux" || t.source_bridge == "bimpipe")
                     && (err.to_lowercase().contains("unknown")
                         || err.to_lowercase().contains("method")
                         || err.to_lowercase().contains("not found"))
                 {
                     return Err(
-                        "Connected to bimpipe daemon without schedule table API. Install & restart Revit with Bimplot.RevitBridge to export native XLSX / CSV / TXT / MD schedules."
+                        "Connected to bimmux daemon without schedule table API. Install & restart Revit with Bimplot.RevitBridge to export native XLSX / CSV / TXT / MD schedules."
                             .to_string(),
                     );
                 }

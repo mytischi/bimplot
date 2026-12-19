@@ -4,8 +4,8 @@ Fast batch exporter and CLI for **Autodesk Revit 2024–2026** by arch++.
 
 - **100% standalone** — ships with its own read-only C# Revit Bridge (`Bimplot.RevitBridge`) and ribbon button in `{arch++}`, requiring zero external plugins or Microsoft Excel.
 - **Native multi-format export** — `PDF` (auto TitleBlock incl. GOST `A3×3` or manual paper/orientation, combined album), `DWG` (live setups, AutoCAD 2007–2018, silent `.pcp` cleanup), `IFC` (full Revit IFC Exporter options: `IFC4RV`/`IFC4DTV`/`IFC2x3CV2`, detail level, coordinates, 3D view, phase, `.txt` Psets/parameter/class mappings), `PNG/JPG/TIFF`, and native **pure-Rust Schedules** (`XLSX` via `rust_xlsxwriter`, `CSV` with UTF-8 BOM/CP1251, `TXT`, `MD`) + `ZIP`.
-- **Open YAML Presets (`export-preset.v1`)** — watched live on disk (`%LOCALAPPDATA%\bimplot\presets\`, `%LOCALAPPDATA%\bimpipe\presets\`, `<project>\.bimplot\presets\`). Any human or AI agent can drop a YAML preset and it immediately appears in the UI dropdown and works headlessly from the CLI.
-- **Seamless `bimpipe` interop** — automatically connects to either `Bimplot.RevitBridge` or an existing `Bimpipe.RevitDaemon` Named Pipe.
+- **Open YAML Presets (`export-preset.v1`)** — watched live on disk (`%LOCALAPPDATA%\bimplot\presets\`, `%LOCALAPPDATA%\bimmux\presets\`, `<project>\.bimplot\presets\`). Any human or AI agent can drop a YAML preset and it immediately appears in the UI dropdown and works headlessly from the CLI.
+- **Seamless `bimmux` interop** — automatically connects to either `Bimplot.RevitBridge` or an existing `Bimmux.RevitDaemon` Named Pipe.
 
 ## Architecture
 

@@ -11,7 +11,7 @@ description: >-
 
 # `bimplot` — Revit Batch Export & Open YAML Preset Skill
 
-`bimplot` is a standalone read-only batch exporter and CLI for **Autodesk Revit 2024–2026** (`arch++`). It works completely independently of `bimpipe` (via `Bimplot.RevitBridge.dll`) while also discovering running `bimpipe` Named Pipes automatically.
+`bimplot` is a standalone read-only batch exporter and CLI for **Autodesk Revit 2024–2026** (`arch++`). It works completely independently of `bimmux` (via `Bimplot.RevitBridge.dll`) while also discovering running `bimmux` Named Pipes automatically.
 
 ## 1. Discover Live Revit Instances & Model Catalog
 
@@ -27,7 +27,7 @@ bimplot list --target 2026 --include-links --json
 
 The fastest way to configure an export for an architect (for example, a regional IFC/PDF standard, DWG issue, or schedule pack) is to write a YAML preset matching `schema/export-preset.v1.json` into a watched preset directory:
 
-- User presets: `%LOCALAPPDATA%\bimplot\presets\<slug>.yaml` (also reads `%LOCALAPPDATA%\bimpipe\presets\`)
+- User presets: `%LOCALAPPDATA%\bimplot\presets\<slug>.yaml` (also reads `%LOCALAPPDATA%\bimmux\presets\`)
 - Project-local presets: `<rvt_dir>\.bimplot\presets\<slug>.yaml`
 
 The open `bimplot` desktop window watches these folders via `notify` and reloads the preset dropdown immediately — no restart required.

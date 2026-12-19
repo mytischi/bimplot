@@ -40,11 +40,12 @@ fn instance_dirs() -> Vec<(&'static str, PathBuf)> {
     let root = PathBuf::from(local);
     vec![
         ("bimplot", root.join("bimplot").join("instances")),
+        ("bimmux", root.join("bimmux").join("instances")),
         ("bimpipe", root.join("bimpipe").join("instances")),
     ]
 }
 
-/// Discovers running Revit instances from both `bimplot` bridge and `bimpipe` daemon.
+/// Discovers running Revit instances from `bimplot` bridge, `bimmux` daemon, and legacy `bimpipe` daemon.
 /// If both bridges run inside the same Revit PID, prefers `bimplot` (which supports `export_schedules_data` and full IFC options).
 pub fn probe_targets() -> Vec<LiveTarget> {
     let mut by_pid: HashMap<u32, LiveTarget> = HashMap::new();
@@ -62,8 +63,8 @@ pub fn probe_targets() -> Vec<LiveTarget> {
             let Ok(raw) = fs::read_to_string(&path) else { continue };
             let Ok(meta) = serde_json::from_str::<InstanceMeta>(&raw) else { continue };
 
-            // Skip bimpipe fallback if bimplot bridge is already live for this PID
-            if source == "bimpipe" {
+            // Skip bimmux/bimpipe fallback if a higher-priority bridge is already live for this PID
+            if source == "bimmux" || source == "bimpipe" {
                 if let Some(existing) = by_pid.get(&meta.pid) {
                     if existing.alive {
                         continue;
@@ -115,7 +116,7 @@ pub fn probe_targets() -> Vec<LiveTarget> {
 pub fn resolve_target(selector: Option<&str>) -> Result<LiveTarget, String> {
     let targets = probe_targets();
     if targets.is_empty() {
-        return Err("No live Revit instance found (start Revit with bimplot or bimpipe bridge installed).".to_string());
+        return Err("No live Revit instance found (start Revit with bimplot or bimmux bridge installed).".to_string());
     }
     match selector {
         None => Ok(targets[0].clone()),

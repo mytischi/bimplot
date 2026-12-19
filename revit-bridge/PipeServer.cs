@@ -11,7 +11,7 @@ namespace Bimplot.RevitBridge
 {
     /// <summary>
     /// Strictly Read-Only JSON-RPC Named Pipe server (\\.\pipe\bimplot-revit-<pid>).
-    /// Protocol-compatible with bimpipe's `export_catalog` & `batch_export`, plus `export_schedules_data`.
+    /// Protocol-compatible with bimmux's `export_catalog` & `batch_export`, plus `export_schedules_data`.
     /// </summary>
     internal sealed class PipeServer : IDisposable
     {

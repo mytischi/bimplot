@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://archplusplus.com/schemas/export-preset.v1.json",
   "title": "bimplot Export Preset (export-preset.v1)",
-  "description": "Open YAML/JSON batch export preset shared between bimplot UI, bimplot CLI, bimpipe, and AI agents. Drop into %LOCALAPPDATA%\\bimplot\\presets\\ or <project>\\.bimplot\\presets\\ for instant hot-reload in the UI.",
+  "description": "Open YAML/JSON batch export preset shared between bimplot UI, bimplot CLI, bimmux, and AI agents. Drop into %LOCALAPPDATA%\\bimplot\\presets\\ or <project>\\.bimplot\\presets\\ for instant hot-reload in the UI.",
   "type": "object",
   "required": ["schema", "id", "name"],
   "properties": {

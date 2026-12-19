@@ -25,7 +25,7 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// List live Revit instances (bimplot bridge or bimpipe daemon)
+    /// List live Revit instances (bimplot bridge or bimmux daemon)
     Targets,
 
     /// List sheets, views, schedules, DWG setups, phases, and 3D views in the active Revit model

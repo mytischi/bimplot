@@ -226,17 +226,23 @@ pub fn user_presets_dir() -> PathBuf {
     PathBuf::from(local).join("bimplot").join("presets")
 }
 
+pub fn bimmux_presets_dir() -> PathBuf {
+    let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    PathBuf::from(local).join("bimmux").join("presets")
+}
+
 pub fn bimpipe_presets_dir() -> PathBuf {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
     PathBuf::from(local).join("bimpipe").join("presets")
 }
 
 pub fn watch_dirs(doc_path: Option<&str>) -> Vec<PathBuf> {
-    let mut dirs = vec![user_presets_dir(), bimpipe_presets_dir()];
+    let mut dirs = vec![user_presets_dir(), bimmux_presets_dir(), bimpipe_presets_dir()];
     if let Some(dp) = doc_path {
         if let Some(parent) = Path::new(dp).parent() {
             if parent.exists() {
                 dirs.push(parent.join(".bimplot").join("presets"));
+                dirs.push(parent.join(".bimmux").join("presets"));
                 dirs.push(parent.join(".bimpipe").join("presets"));
             }
         }
@@ -270,10 +276,12 @@ pub fn list_presets(doc_path: Option<&str>) -> Vec<ExportPreset> {
     if let Some(dp) = doc_path {
         if let Some(parent) = Path::new(dp).parent() {
             sources.push(("project", parent.join(".bimplot").join("presets")));
+            sources.push(("project", parent.join(".bimmux").join("presets")));
             sources.push(("project", parent.join(".bimpipe").join("presets")));
         }
     }
     sources.push(("user", user_presets_dir()));
+    sources.push(("user", bimmux_presets_dir()));
     sources.push(("user", bimpipe_presets_dir()));
 
     for (origin, dir) in sources {
@@ -374,7 +382,7 @@ pub fn slugify(raw: &str) -> String {
 }
 
 /// Converts an `ExportPreset` + runtime selection into the `batch_export` JSON-RPC params accepted by both
-/// `Bimplot.RevitBridge` and `Bimpipe.RevitDaemon`.
+/// `Bimplot.RevitBridge` and `Bimmux.RevitDaemon`.
 pub fn preset_to_rpc_params(preset: &ExportPreset, out_dir: &str, selected_ids: &[i64], dry_run: bool) -> Value {
     let has = |f: &str| preset.formats.iter().any(|x| x.eq_ignore_ascii_case(f));
     let folder_by = if preset.folder_by_format { "{Format}" } else { "" };
