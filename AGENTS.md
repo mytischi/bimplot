@@ -17,7 +17,8 @@ If you cannot open that file, follow the short version:
 - A new release alone is not a reason to edit the page. Release notes belong in GitHub Releases.
 - Show the maintainer a local preview and get approval before publishing.
 
-These rules cover the website only. The README, `docs/` and the agent skill may stay technical.
+The same rules apply to `README.md`, the first page visitors see on GitHub. Keep it short and say what becomes easier.
+Technical details go to `docs/commands.md` (formats, commands), `docs/development.md` (architecture, build) and the agent skill.
 
 ## Agent skill
 

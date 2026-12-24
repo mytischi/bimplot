@@ -120,14 +120,14 @@ jobs:
             $notes = @(
               "## bimplot $tag (Windows x64)",
               "",
-              "Fast, standalone Tauri 2 batch exporter & UNIX CLI for Autodesk Revit 2024–2026 by `{arch++}`.",
+              "Batch export from Revit 2024–2026: sheets to PDF and DWG, the model to IFC, schedules to Excel.",
               "",
               "### One-line install (PowerShell)",
               '```powershell',
               "irm https://raw.githubusercontent.com/mytischi/bimplot/main/install.ps1 | iex",
               '```',
               "",
-              "Includes `bimplot.exe` (Geist Zen GUI), `bimplot.com` (synchronous CLI + pure-Rust XLSX/CSV/TXT/MD schedules), `Bimplot.RevitBridge.dll` (`net48` + `net8.0-windows`), and `schema/export-preset.v1.json`."
+              "Formats and commands: https://github.com/mytischi/bimplot/blob/main/docs/commands.md"
             ) -join "`n"
             gh release create $tag @assets --title "bimplot $tag" --notes $notes --generate-notes
           }
