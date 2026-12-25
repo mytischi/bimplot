@@ -5,6 +5,7 @@ import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialo
 import type {
   BatchExportResult,
   CatalogResponse,
+  ExpectedDocument,
   ExportPreset,
   LiveTarget,
   ScheduleExportResult,
@@ -70,7 +71,6 @@ export function makeDefaultPreset(): ExportPreset {
       export_2d_elements: true,
       ifc_common_psets: true,
       include_site_elevation: true,
-      store_ifc_guid: false,
       revit_psets: false,
       base_quantities: false,
     },
@@ -180,17 +180,26 @@ export async function runBatchExport(
   target: string | null,
   preset: ExportPreset,
   outDir: string,
-  selectedIds: number[]
+  selectedIds: number[],
+  expectedDocument: ExpectedDocument | null
 ): Promise<BatchExportResult> {
   if (!isTauri()) {
     await new Promise((r) => setTimeout(r, 500));
-    return { out_dir: outDir, exported_count: selectedIds.length * Math.max(1, preset.formats.length), duration_ms: 510 };
+    return {
+      out_dir: outDir,
+      exported_count: selectedIds.length * Math.max(1, preset.formats.length),
+      failed_count: 0,
+      failures: [],
+      notices: [],
+      duration_ms: 510,
+    };
   }
   return invoke<BatchExportResult>("run_batch_export", {
     target,
     preset,
     outDir,
     selectedIds,
+    expectedDocument,
   });
 }
 
@@ -198,17 +207,26 @@ export async function runSchedulesExport(
   target: string | null,
   preset: ExportPreset,
   outDir: string,
-  selectedIds: number[]
+  selectedIds: number[],
+  expectedDocument: ExpectedDocument | null
 ): Promise<ScheduleExportResult> {
   if (!isTauri()) {
     await new Promise((r) => setTimeout(r, 400));
-    return { out_dir: outDir, exported_count: preset.schedule_formats.length, files: [] };
+    return {
+      out_dir: outDir,
+      exported_count: preset.schedule_formats.length,
+      failed_count: 0,
+      failures: [],
+      notices: [],
+      files: [],
+    };
   }
   return invoke<ScheduleExportResult>("run_schedules_export", {
     target,
     preset,
     outDir,
     selectedIds,
+    expectedDocument,
   });
 }
 

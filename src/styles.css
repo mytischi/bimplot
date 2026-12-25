@@ -638,10 +638,6 @@ tbody tr.dim {
   opacity: 0.42;
 }
 
-tbody tr.collision {
-  background: color-mix(in srgb, var(--w-accent) 10%, transparent);
-}
-
 td {
   padding: 8px 10px;
   vertical-align: middle;
@@ -723,9 +719,8 @@ input[type="checkbox"]:checked::after {
   text-overflow: ellipsis;
 }
 
-.col-file.err {
-  color: var(--w-accent);
-  font-weight: 500;
+.col-file.renamed {
+  color: var(--w-ink);
 }
 
 .empty-state {
@@ -993,7 +988,79 @@ input[type="checkbox"]:checked::after {
   color: var(--w-accent);
 }
 
-/* 6. Progress & Calm Footer */
+/* 6. Expandable Failures & Notices Report */
+.export-report {
+  border-top: 1px solid var(--w-border);
+  background: var(--w-surface);
+  flex-shrink: 0;
+  max-height: 150px;
+  display: flex;
+  flex-direction: column;
+}
+
+.export-report-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--w-border);
+  flex-shrink: 0;
+}
+
+.export-report-title {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--w-ink);
+}
+
+.export-report-body {
+  padding: 8px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.report-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.report-item {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.report-item.err .report-msg {
+  color: var(--w-accent);
+}
+
+.report-item.note .report-msg {
+  color: var(--w-muted);
+}
+
+.report-tag {
+  font-family: var(--w-mono);
+  font-size: 10px;
+  color: var(--w-accent);
+  border: 1px solid color-mix(in srgb, var(--w-accent) 45%, var(--w-border));
+  padding: 0 4px;
+  flex-shrink: 0;
+}
+
+.report-msg {
+  word-break: break-word;
+}
+
+/* 7. Progress & Calm Footer */
 .progress-bar {
   height: 2px;
   width: 100%;
@@ -1022,7 +1089,7 @@ input[type="checkbox"]:checked::after {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
   flex-wrap: wrap;
   padding: 9px 16px;
   border-top: 1px solid var(--w-border);
@@ -1042,7 +1109,8 @@ input[type="checkbox"]:checked::after {
   font-size: 11px;
   color: var(--w-ink);
   cursor: pointer;
-  max-width: 310px;
+  max-width: 240px;
+  min-width: 0;
   transition: color 0.14s ease;
 }
 
@@ -1066,17 +1134,29 @@ input[type="checkbox"]:checked::after {
 .footer-right {
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px 10px;
+  min-width: 0;
 }
 
 .summary-txt {
   font-family: var(--w-mono);
   font-size: 11px;
   color: var(--w-muted);
-  max-width: 300px;
+  max-width: 280px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.summary-txt.clickable {
+  cursor: pointer;
+}
+
+.summary-txt.clickable:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .summary-txt.err {

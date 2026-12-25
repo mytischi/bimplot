@@ -40,6 +40,7 @@ export interface SheetItem {
   width_mm?: number;
   height_mm?: number;
   is_placeholder?: boolean;
+  link?: string;
   source_doc?: string;
   is_linked?: boolean;
 }
@@ -50,6 +51,7 @@ export interface ViewItem {
   view_type?: string;
   type?: string;
   scale?: number;
+  link?: string;
   source_doc?: string;
   is_linked?: boolean;
 }
@@ -59,14 +61,25 @@ export interface ScheduleItem {
   name: string;
   category?: string;
   rows?: number;
+  link?: string;
   source_doc?: string;
   is_linked?: boolean;
+}
+
+export interface ProjectInfo {
+  project_number?: string;
+  project_name?: string;
+  building_name?: string;
+  client_name?: string;
+  issue_date?: string;
+  status?: string;
 }
 
 export interface CatalogResponse {
   document: string;
   path?: string;
   is_workshared?: boolean;
+  project_info?: ProjectInfo;
   sheets_count: number;
   sheets: SheetItem[];
   views: ViewItem[];
@@ -125,7 +138,6 @@ export interface IfcSettings {
   export_2d_elements: boolean;
   ifc_common_psets: boolean;
   include_site_elevation: boolean;
-  store_ifc_guid: boolean;
   revit_psets: boolean;
   base_quantities: boolean;
 }
@@ -165,12 +177,25 @@ export interface ExportPreset {
   origin?: string | null;
 }
 
+export interface ExpectedDocument {
+  title: string;
+  path: string;
+}
+
+export interface ExportFailure {
+  format: string;
+  message: string;
+}
+
 export interface BatchExportResult {
   document?: string;
   out_dir: string;
   dry_run?: boolean;
   planned_count?: number;
   exported_count: number;
+  failed_count?: number;
+  failures?: ExportFailure[];
+  notices?: string[];
   combined_pdfs?: string[];
   zip_path?: string | null;
   warnings?: string[];
@@ -179,7 +204,11 @@ export interface BatchExportResult {
 
 export interface ScheduleExportResult {
   out_dir: string;
+  planned_count?: number;
   exported_count: number;
+  failed_count?: number;
+  failures?: ExportFailure[];
+  notices?: string[];
   files: string[];
   zip_path?: string | null;
 }
