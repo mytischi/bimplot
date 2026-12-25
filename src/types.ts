@@ -27,6 +27,7 @@ export interface LiveTarget {
   live_initialized?: boolean | null;
   live_active_document?: string | null;
   source_bridge: string;
+  capabilities?: string[];
 }
 
 export interface SheetItem {
@@ -177,6 +178,20 @@ export interface ExportPreset {
   origin?: string | null;
 }
 
+export type ConflictPolicy = "replace" | "rename";
+
+export interface ScheduleItemRef {
+  id: number;
+  name: string;
+}
+
+export interface ExportConflictsResult {
+  existing: string[];
+  planned_count: number;
+  can_rename: boolean;
+  cancelled?: boolean;
+}
+
 export interface ExpectedDocument {
   title: string;
   path: string;
@@ -200,6 +215,7 @@ export interface BatchExportResult {
   zip_path?: string | null;
   warnings?: string[];
   duration_ms?: number;
+  cancelled?: boolean;
 }
 
 export interface ScheduleExportResult {
@@ -211,6 +227,7 @@ export interface ScheduleExportResult {
   notices?: string[];
   files: string[];
   zip_path?: string | null;
+  cancelled?: boolean;
 }
 
 export interface UpdateCheckStatus {

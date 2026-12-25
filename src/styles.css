@@ -142,8 +142,13 @@ select {
   white-space: nowrap;
 }
 
-.doc-btn:hover {
+.doc-btn:hover:not(:disabled) {
   color: var(--w-accent);
+}
+
+.doc-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .tb-div {
@@ -369,9 +374,14 @@ select {
   transition: color 0.14s ease, background 0.14s ease;
 }
 
-.icon-btn:hover {
+.icon-btn:hover:not(:disabled) {
   color: var(--w-ink);
   background: var(--w-surface);
+}
+
+.icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .icon-btn.close:hover {
@@ -454,8 +464,13 @@ select {
   transition: color 0.14s ease;
 }
 
-.scope-btn:hover {
+.scope-btn:hover:not(:disabled) {
   color: var(--w-accent);
+}
+
+.scope-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .scope-btn.active {
@@ -543,9 +558,14 @@ select {
   text-overflow: ellipsis;
 }
 
-.preset-btn:hover,
+.preset-btn:hover:not(:disabled),
 .dd-wrap.open .preset-btn {
   border-color: var(--w-border-hi);
+}
+
+.preset-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .preset-btn svg.ico {
@@ -1126,9 +1146,14 @@ input[type="checkbox"]:checked::after {
   transition: color 0.14s ease;
 }
 
-.dest-btn:hover,
-.dest-btn:hover svg {
+.dest-btn:hover:not(:disabled),
+.dest-btn:hover:not(:disabled) svg {
   color: var(--w-accent);
+}
+
+.dest-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .footer-right {
@@ -1138,13 +1163,14 @@ input[type="checkbox"]:checked::after {
   justify-content: flex-end;
   gap: 8px 10px;
   min-width: 0;
+  margin-left: auto;
 }
 
 .summary-txt {
   font-family: var(--w-mono);
   font-size: 11px;
   color: var(--w-muted);
-  max-width: 280px;
+  max-width: min(420px, 100%);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1165,6 +1191,10 @@ input[type="checkbox"]:checked::after {
 
 .summary-txt.ok {
   color: var(--w-ink);
+}
+
+.summary-txt.neutral {
+  color: color-mix(in srgb, var(--w-ink) 74%, var(--w-muted));
 }
 
 .link-btn {
@@ -1192,10 +1222,12 @@ input[type="checkbox"]:checked::after {
   padding: 6px 14px;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 7px;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
   transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
@@ -1208,4 +1240,164 @@ input[type="checkbox"]:checked::after {
 .btn-primary:disabled {
   opacity: 0.35;
   cursor: not-allowed;
+}
+
+.btn-secondary,
+.btn-cancel {
+  appearance: none;
+  border: 1px solid var(--w-border-hi);
+  background: var(--w-bg);
+  color: var(--w-ink);
+  padding: 6px 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.btn-secondary:hover:not(:disabled),
+.btn-cancel:hover:not(:disabled) {
+  border-color: var(--w-ink);
+  background: var(--w-raise);
+}
+
+.btn-cancel:hover:not(:disabled),
+.btn-replace:hover:not(:disabled) {
+  border-color: var(--w-accent);
+  color: var(--w-accent);
+  background: var(--w-bg);
+}
+
+.btn-secondary:disabled,
+.btn-cancel:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-primary:focus-visible,
+.btn-secondary:focus-visible,
+.btn-cancel:focus-visible {
+  outline: 1.5px solid var(--w-ink);
+  outline-offset: 2px;
+}
+
+/* Keep Export / Cancel / Stopping button width stable across state transitions */
+.btn-action {
+  display: inline-grid;
+  place-items: center;
+}
+
+.btn-action-face,
+.btn-action-sizer {
+  grid-area: 1 / 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+
+.btn-action-sizer {
+  visibility: hidden;
+  pointer-events: none;
+  height: 0;
+  overflow: hidden;
+}
+
+/* 8. Conflict Resolution Modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(5, 5, 6, 0.62);
+}
+
+.theme-light .modal-backdrop {
+  background: rgba(24, 24, 27, 0.36);
+}
+
+.modal-dialog {
+  width: min(460px, 100%);
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+  background: var(--w-menu);
+  color: var(--w-ink);
+  border: 1px solid var(--w-border-hi);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.42);
+}
+
+.theme-light .modal-dialog {
+  box-shadow: 0 16px 38px rgba(24, 24, 27, 0.16);
+}
+
+.modal-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--w-ink);
+}
+
+.modal-desc {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--w-muted);
+}
+
+.modal-file-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 0;
+  flex: 1 1 auto;
+  min-height: 44px;
+  max-height: 170px;
+  overflow-y: auto;
+  border: 1px solid var(--w-border);
+  background: var(--w-surface);
+}
+
+.modal-file-item {
+  padding: 5px 10px;
+  font-family: var(--w-mono);
+  font-size: 11px;
+  color: var(--w-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-bottom: 1px solid color-mix(in srgb, var(--w-border) 55%, transparent);
+}
+
+.modal-file-item:last-child {
+  border-bottom: none;
+}
+
+.modal-note {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--w-muted);
+}
+
+.modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+.modal-actions .btn-replace {
+  margin-right: auto;
 }

@@ -1,8 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  CANCEL_GUARD_MS,
+  chooseOnConflict,
   classifyExportOutcome,
   documentKey,
+  getCancelButtonState,
   isDocumentChangedError,
   resolveSelectionAfterRefresh,
 } from "./exportOutcome.ts";
@@ -159,4 +162,176 @@ test("resolveSelectionAfterRefresh handles fresh load, same doc, different doc, 
     clearSelection: true,
   });
   assert.deepEqual([...cleared], []);
+});
+
+test("classifyExportOutcome: cancelled in queue (0 files) is neutral with no open-folder link", () => {
+  const res = classifyExportOutcome({
+    exported_count: 0,
+    planned_count: 5,
+    failed_count: 0,
+    failures: [],
+    notices: [],
+    out_dir: "D:\\OUT",
+    cancelled: true,
+  });
+
+  assert.equal(res.status, "cancelled");
+  assert.equal(res.isError, false);
+  assert.equal(res.exportedCount, 0);
+  assert.equal(res.failedCount, 0);
+  assert.equal(res.hasDetails, false);
+  assert.equal(res.openPath, undefined);
+});
+
+test("classifyExportOutcome: cancelled after writing files exposes openPath and real failures", () => {
+  const res = classifyExportOutcome({
+    exported_count: 3,
+    planned_count: 8,
+    failed_count: 1,
+    failures: [{ format: "dwg", message: "Sheet A-102 failed" }],
+    notices: [],
+    out_dir: "D:\\OUT",
+    cancelled: true,
+  });
+
+  assert.equal(res.status, "cancelled");
+  assert.equal(res.isError, false);
+  assert.equal(res.exportedCount, 3);
+  assert.equal(res.failedCount, 1);
+  assert.equal(res.hasDetails, true);
+  assert.equal(res.firstFailureMessage, "Sheet A-102 failed");
+  assert.equal(res.openPath, "D:\\OUT");
+});
+
+test("classifyExportOutcome: cancelled=false keeps normal success classification", () => {
+  const res = classifyExportOutcome({
+    exported_count: 5,
+    planned_count: 5,
+    failed_count: 0,
+    failures: [],
+    out_dir: "D:\\OUT",
+    cancelled: false,
+  });
+
+  assert.equal(res.status, "success");
+  assert.equal(res.isError, false);
+  assert.equal(res.openPath, "D:\\OUT");
+});
+
+test("getCancelButtonState: respects capability, scope, 600ms guard, and stopping", () => {
+  // Sheets with cancel_export capability during first 600ms guard
+  const guarded = getCancelButtonState({
+    scope: "sheets",
+    capabilities: ["on_conflict", "cancel_export"],
+    stopping: false,
+    elapsedMs: CANCEL_GUARD_MS - 1,
+  });
+  assert.equal(guarded.supported, true);
+  assert.equal(guarded.inGuardWindow, true);
+  assert.equal(guarded.disabled, false);
+  assert.equal(guarded.canClick, false);
+  assert.equal(guarded.label, "cancel");
+  assert.equal(guarded.needsBridgeUpdate, false);
+
+  // At 600ms threshold, clicks are accepted
+  const ready = getCancelButtonState({
+    scope: "views",
+    capabilities: ["cancel_export"],
+    stopping: false,
+    elapsedMs: CANCEL_GUARD_MS,
+  });
+  assert.equal(ready.supported, true);
+  assert.equal(ready.inGuardWindow, false);
+  assert.equal(ready.disabled, false);
+  assert.equal(ready.canClick, true);
+  assert.equal(ready.label, "cancel");
+
+  // Stopping disables button and switches label
+  const stopping = getCancelButtonState({
+    scope: "sheets",
+    capabilities: ["cancel_export"],
+    stopping: true,
+    elapsedMs: 1200,
+  });
+  assert.equal(stopping.disabled, true);
+  assert.equal(stopping.canClick, false);
+  assert.equal(stopping.label, "stopping");
+
+  // Old bridge without cancel_export disables cancel for sheets and views
+  const unsupportedSheets = getCancelButtonState({
+    scope: "sheets",
+    capabilities: [],
+    stopping: false,
+    elapsedMs: 2000,
+  });
+  assert.equal(unsupportedSheets.supported, false);
+  assert.equal(unsupportedSheets.disabled, true);
+  assert.equal(unsupportedSheets.canClick, false);
+  assert.equal(unsupportedSheets.needsBridgeUpdate, true);
+
+  const unsupportedViews = getCancelButtonState({
+    scope: "views",
+    capabilities: undefined,
+    stopping: false,
+    elapsedMs: 2000,
+  });
+  assert.equal(unsupportedViews.supported, false);
+  assert.equal(unsupportedViews.disabled, true);
+  assert.equal(unsupportedViews.needsBridgeUpdate, true);
+
+  // Schedules always support cancel even with old/empty bridge capabilities
+  const schedulesGuarded = getCancelButtonState({
+    scope: "schedules",
+    capabilities: [],
+    stopping: false,
+    elapsedMs: 100,
+  });
+  assert.equal(schedulesGuarded.supported, true);
+  assert.equal(schedulesGuarded.disabled, false);
+  assert.equal(schedulesGuarded.canClick, false);
+  assert.equal(schedulesGuarded.needsBridgeUpdate, false);
+
+  const schedulesReady = getCancelButtonState({
+    scope: "schedules",
+    capabilities: undefined,
+    stopping: false,
+    elapsedMs: 700,
+  });
+  assert.equal(schedulesReady.supported, true);
+  assert.equal(schedulesReady.disabled, false);
+  assert.equal(schedulesReady.canClick, true);
+});
+
+test("chooseOnConflict: picks rename when no conflicts and supported, replace otherwise, prompts on conflicts", () => {
+  // No conflicts: use rename when canRename is true to protect files appearing between check and export
+  assert.equal(chooseOnConflict({ hasConflicts: false, canRename: true }), "rename");
+  // No conflicts on old bridge without rename support: fall back to replace
+  assert.equal(chooseOnConflict({ hasConflicts: false, canRename: false }), "replace");
+
+  // Conflicts without user choice -> prompt modal
+  assert.equal(chooseOnConflict({ hasConflicts: true, canRename: true }), "prompt");
+  assert.equal(chooseOnConflict({ hasConflicts: true, canRename: false }), "prompt");
+
+  // Conflicts with explicit user choice
+  assert.equal(
+    chooseOnConflict({ hasConflicts: true, canRename: true, userChoice: "replace" }),
+    "replace"
+  );
+  assert.equal(
+    chooseOnConflict({ hasConflicts: true, canRename: true, userChoice: "rename" }),
+    "rename"
+  );
+  assert.equal(
+    chooseOnConflict({ hasConflicts: true, canRename: false, userChoice: "replace" }),
+    "replace"
+  );
+  // Disallow rename when bridge does not support it
+  assert.equal(
+    chooseOnConflict({ hasConflicts: true, canRename: false, userChoice: "rename" }),
+    "cancel"
+  );
+  assert.equal(
+    chooseOnConflict({ hasConflicts: true, canRename: true, userChoice: "cancel" }),
+    "cancel"
+  );
 });

@@ -1,4 +1,6 @@
-import type { ExportFailure } from "./types";
+import type { ConflictPolicy, ExportFailure, ScopeKind } from "./types";
+
+export const CANCEL_GUARD_MS = 600;
 
 export interface ExportOutcomeInput {
   exported_count: number;
@@ -7,9 +9,10 @@ export interface ExportOutcomeInput {
   failures?: ExportFailure[];
   notices?: string[];
   out_dir?: string;
+  cancelled?: boolean;
 }
 
-export type ExportOutcomeStatus = "success" | "partial" | "failure";
+export type ExportOutcomeStatus = "success" | "partial" | "failure" | "cancelled";
 
 export interface ExportOutcome {
   status: ExportOutcomeStatus;
@@ -24,8 +27,8 @@ export interface ExportOutcome {
 }
 
 /**
- * Classifies an export result as "success", "partial" (some exported, some failed),
- * or "failure" (0 files exported).
+ * Classifies an export result as "cancelled", "success", "partial"
+ * (some exported, some failed), or "failure" (0 files exported).
  */
 export function classifyExportOutcome(res: ExportOutcomeInput): ExportOutcome {
   const failures = Array.isArray(res.failures) ? res.failures : [];
@@ -34,6 +37,24 @@ export function classifyExportOutcome(res: ExportOutcomeInput): ExportOutcome {
     : [];
   const exportedCount = Math.max(0, res.exported_count ?? 0);
   const failedCount = Math.max(0, res.failed_count ?? 0, failures.length);
+  const firstFailureMessage =
+    failures.find((f) => typeof f.message === "string" && f.message.trim().length > 0)?.message.trim() ??
+    null;
+  const hasDetails = failures.length > 0 || notices.length > 0;
+
+  if (res.cancelled === true) {
+    return {
+      status: "cancelled",
+      exportedCount,
+      failedCount,
+      failures,
+      notices,
+      firstFailureMessage,
+      hasDetails,
+      isError: false,
+      openPath: exportedCount > 0 && res.out_dir ? res.out_dir : undefined,
+    };
+  }
 
   let status: ExportOutcomeStatus;
   if (exportedCount === 0) {
@@ -44,10 +65,6 @@ export function classifyExportOutcome(res: ExportOutcomeInput): ExportOutcome {
     status = "success";
   }
 
-  const firstFailureMessage =
-    failures.find((f) => typeof f.message === "string" && f.message.trim().length > 0)?.message.trim() ??
-    null;
-
   return {
     status,
     exportedCount,
@@ -55,10 +72,70 @@ export function classifyExportOutcome(res: ExportOutcomeInput): ExportOutcome {
     failures,
     notices,
     firstFailureMessage,
-    hasDetails: failures.length > 0 || notices.length > 0,
+    hasDetails,
     isError: status !== "success",
     openPath: res.out_dir || undefined,
   };
+}
+
+export interface CancelButtonStateInput {
+  scope: ScopeKind;
+  capabilities?: readonly string[] | null;
+  stopping: boolean;
+  elapsedMs: number;
+  guardMs?: number;
+}
+
+export interface CancelButtonState {
+  supported: boolean;
+  inGuardWindow: boolean;
+  canClick: boolean;
+  disabled: boolean;
+  label: "cancel" | "stopping";
+  needsBridgeUpdate: boolean;
+}
+
+export function getCancelButtonState(input: CancelButtonStateInput): CancelButtonState {
+  const guardMs = input.guardMs ?? CANCEL_GUARD_MS;
+  const supported =
+    input.scope === "schedules" ||
+    (Array.isArray(input.capabilities) && input.capabilities.includes("cancel_export"));
+  const inGuardWindow = input.elapsedMs < guardMs;
+  const disabled = !supported || input.stopping;
+  const canClick = supported && !input.stopping && !inGuardWindow;
+
+  return {
+    supported,
+    inGuardWindow,
+    canClick,
+    disabled,
+    label: input.stopping ? "stopping" : "cancel",
+    needsBridgeUpdate: !supported,
+  };
+}
+
+export interface ChooseOnConflictInput {
+  hasConflicts: boolean;
+  canRename: boolean;
+  userChoice?: ConflictPolicy | "cancel" | null;
+}
+
+export function chooseOnConflict(
+  input: ChooseOnConflictInput
+): ConflictPolicy | "cancel" | "prompt" {
+  if (!input.hasConflicts) {
+    return input.canRename ? "rename" : "replace";
+  }
+  if (input.userChoice === "cancel") {
+    return "cancel";
+  }
+  if (input.userChoice === "replace") {
+    return "replace";
+  }
+  if (input.userChoice === "rename") {
+    return input.canRename ? "rename" : "cancel";
+  }
+  return "prompt";
 }
 
 const DOC_CHANGED_PATTERNS: readonly RegExp[] = [

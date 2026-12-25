@@ -21,6 +21,8 @@ import {
   X,
 } from "lucide-react";
 import {
+  cancelExport,
+  checkExportConflicts,
   checkUpdate,
   exportPresetFile,
   getAppVersion,
@@ -48,8 +50,11 @@ import {
   windowStartDragging,
 } from "./api";
 import {
+  CANCEL_GUARD_MS,
+  chooseOnConflict,
   classifyExportOutcome,
   documentKey,
+  getCancelButtonState,
   isDocumentChangedError,
   resolveSelectionAfterRefresh,
 } from "./exportOutcome";
@@ -64,15 +69,25 @@ import {
 import { t } from "./i18n";
 import type {
   CatalogResponse,
+  ConflictPolicy,
   ExpectedDocument,
+  ExportConflictsResult,
   ExportFailure,
   ExportPreset,
   Lang,
   LiveTarget,
+  ScheduleItemRef,
   ScopeKind,
   SettingsTab,
   Theme,
 } from "./types";
+
+function createExportId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `exp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 function basename(path: string): string {
   if (!path) return "";
@@ -105,12 +120,14 @@ interface RowEntry {
 }
 
 interface NoticeState {
-  kind: "ok" | "err";
+  kind: "ok" | "err" | "neutral";
   text: string;
   openPath?: string;
   failures?: ExportFailure[];
   notices?: string[];
 }
+
+type ExportPhase = "idle" | "checking" | "confirming" | "running";
 
 export default function App() {
   const [lang, setLang] = useState<Lang>(() =>
@@ -150,10 +167,32 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("pdf");
 
   // Execution / feedback state
-  const [exporting, setExporting] = useState(false);
+  const [exportPhase, setExportPhase] = useState<ExportPhase>("idle");
+  const [stopping, setStopping] = useState(false);
+  const [conflictPrompt, setConflictPrompt] = useState<ExportConflictsResult | null>(null);
   const [notice, setNotice] = useState<NoticeState | null>(null);
   const [reportExpanded, setReportExpanded] = useState(false);
   const [saveFlash, setSaveFlash] = useState(false);
+
+  const exportPhaseRef = useRef<ExportPhase>("idle");
+  const exportIdRef = useRef<string | null>(null);
+  const exportStartedAtRef = useRef<number>(0);
+  const cancelRequestedRef = useRef<boolean>(false);
+  const conflictResolverRef = useRef<((choice: ConflictPolicy | "cancel") => void) | null>(null);
+  const exportBtnRef = useRef<HTMLButtonElement | null>(null);
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const modalRenameBtnRef = useRef<HTMLButtonElement | null>(null);
+  const modalCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const langRef = useRef<Lang>(lang);
+  langRef.current = lang;
+
+  const setExportPhaseSync = (next: ExportPhase) => {
+    exportPhaseRef.current = next;
+    setExportPhase(next);
+  };
+
+  const exportBusy = exportPhase !== "idle";
+  const exportActive = exportPhase === "checking" || exportPhase === "running";
 
   // Self-update state
   const [appVersion, setAppVersion] = useState<string>("0.1.2");
@@ -205,6 +244,64 @@ export default function App() {
       document.removeEventListener("keydown", onKey);
     };
   }, []);
+
+  const resolveConflictPrompt = useCallback((choice: ConflictPolicy | "cancel") => {
+    const resolver = conflictResolverRef.current;
+    conflictResolverRef.current = null;
+    setConflictPrompt(null);
+    if (resolver) resolver(choice);
+    requestAnimationFrame(() => {
+      exportBtnRef.current?.focus();
+    });
+  }, []);
+
+  // Conflict dialog accessibility: initial focus, Escape, and focus trap
+  useEffect(() => {
+    if (!conflictPrompt) return;
+    const initialBtn = conflictPrompt.can_rename
+      ? modalRenameBtnRef.current
+      : modalCancelBtnRef.current;
+    initialBtn?.focus();
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        resolveConflictPrompt("cancel");
+        return;
+      }
+      if (e.key === "Tab") {
+        const container = modalRef.current;
+        if (!container) return;
+        const focusables = Array.from(
+          container.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        );
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || !container.contains(active) || active === first) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!active || !container.contains(active) || active === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [conflictPrompt, resolveConflictPrompt]);
 
   const refreshPresets = useCallback(async (docPath?: string | null, selectFirstIfEmpty = false) => {
     try {
@@ -583,6 +680,7 @@ export default function App() {
   };
 
   const handleSelectScope = (scope: ScopeKind) => {
+    if (exportBusy) return;
     updatePreset((p) => ({ ...p, scope }));
     lastClickedIdx.current = null;
     if (drawerOpen) {
@@ -706,23 +804,139 @@ export default function App() {
     preset.scope === "schedules" ? preset.schedule_formats : preset.formats;
 
   const canExport =
-    !exporting &&
+    !exportBusy &&
     Boolean(catalog) &&
     selectedScopeIds.length > 0 &&
     activeFormats.length > 0;
 
+  const activeTargetObj = useMemo(
+    () => targets.find((x) => `pid:${x.meta.pid}` === activeTarget) ?? targets[0] ?? null,
+    [targets, activeTarget]
+  );
+
+  const cancelBtnState = useMemo(
+    () =>
+      getCancelButtonState({
+        scope: preset.scope,
+        capabilities: activeTargetObj?.capabilities,
+        stopping,
+        elapsedMs: CANCEL_GUARD_MS,
+      }),
+    [preset.scope, activeTargetObj?.capabilities, stopping]
+  );
+
+  const handleCancelClick = () => {
+    if (exportPhaseRef.current !== "checking" && exportPhaseRef.current !== "running") return;
+    const elapsedMs = Date.now() - exportStartedAtRef.current;
+    const state = getCancelButtonState({
+      scope: preset.scope,
+      capabilities: activeTargetObj?.capabilities,
+      stopping,
+      elapsedMs,
+    });
+    if (!state.canClick) return;
+    cancelRequestedRef.current = true;
+    setStopping(true);
+    const id = exportIdRef.current;
+    if (id) {
+      void cancelExport(activeTarget, id).catch(() => {
+        // Ignore pipe errors on cancel; the running export call will settle normally.
+      });
+    }
+  };
+
   const handleExport = async () => {
-    if (!canExport) return;
-    setExporting(true);
+    if (!canExport || exportPhaseRef.current !== "idle") return;
+    setTargetMenuOpen(false);
+    setPresetMenuOpen(false);
+    setNewPresetRowOpen(false);
+
+    const exportId = createExportId();
+    exportIdRef.current = exportId;
+    cancelRequestedRef.current = false;
+    exportStartedAtRef.current = Date.now();
+    setStopping(false);
+    setExportPhaseSync("checking");
     setNotice(null);
     setReportExpanded(false);
-    const t0 = performance.now();
+
     const expectedDoc: ExpectedDocument | null = catalog
       ? { title: catalog.document || "", path: catalog.path || "" }
       : null;
+
+    let checkingConflicts = true;
     try {
       const targetDir = outDir || (await getDefaultOutDir(catalog?.path));
       if (!outDir) setOutDir(targetDir);
+
+      if (cancelRequestedRef.current) {
+        setNotice({
+          kind: "neutral",
+          text: t(langRef.current, "status.cancelled", { n: 0 }),
+        });
+        return;
+      }
+
+      const scheduleItems: ScheduleItemRef[] =
+        preset.scope === "schedules"
+          ? allScopeRows
+              .filter((r) => selectedIds.has(r.id))
+              .map((r) => ({ id: r.id, name: r.name }))
+          : [];
+
+      const conflicts = await checkExportConflicts({
+        target: activeTarget,
+        preset,
+        outDir: targetDir,
+        selectedIds: selectedScopeIds,
+        expectedDocument: expectedDoc,
+        exportId,
+        scheduleItems,
+      });
+      checkingConflicts = false;
+
+      if (cancelRequestedRef.current || conflicts.cancelled) {
+        setNotice({
+          kind: "neutral",
+          text: t(langRef.current, "status.cancelled", { n: 0 }),
+        });
+        return;
+      }
+
+      let decision = chooseOnConflict({
+        hasConflicts: conflicts.existing.length > 0,
+        canRename: conflicts.can_rename,
+      });
+
+      if (decision === "prompt") {
+        setExportPhaseSync("confirming");
+        const userChoice = await new Promise<ConflictPolicy | "cancel">((resolve) => {
+          conflictResolverRef.current = resolve;
+          setConflictPrompt(conflicts);
+        });
+        conflictResolverRef.current = null;
+        setConflictPrompt(null);
+
+        decision = chooseOnConflict({
+          hasConflicts: true,
+          canRename: conflicts.can_rename,
+          userChoice,
+        });
+
+        if (decision === "cancel" || decision === "prompt") {
+          return;
+        }
+        // Reset the 600 ms guard so a fast click closing the dialog cannot cancel the export.
+        exportStartedAtRef.current = Date.now();
+      }
+
+      if (decision === "cancel") {
+        return;
+      }
+      const onConflict: ConflictPolicy = decision;
+
+      setExportPhaseSync("running");
+      const t0 = performance.now();
 
       let outcome: ReturnType<typeof classifyExportOutcome>;
       let sec: string;
@@ -733,7 +947,9 @@ export default function App() {
           preset,
           targetDir,
           selectedScopeIds,
-          expectedDoc
+          expectedDoc,
+          onConflict,
+          exportId
         );
         sec = ((performance.now() - t0) / 1000).toFixed(1);
         outcome = classifyExportOutcome(res);
@@ -743,32 +959,47 @@ export default function App() {
           preset,
           targetDir,
           selectedScopeIds,
-          expectedDoc
+          expectedDoc,
+          onConflict,
+          exportId
         );
         sec = ((res.duration_ms ?? performance.now() - t0) / 1000).toFixed(1);
         outcome = classifyExportOutcome(res);
       }
 
-      if (outcome.status === "success") {
+      const curLang = langRef.current;
+      if (outcome.status === "cancelled") {
+        setNotice({
+          kind: "neutral",
+          text: t(curLang, "status.cancelled", { n: outcome.exportedCount }),
+          openPath: outcome.openPath,
+          failures: outcome.failures,
+          notices: outcome.notices,
+        });
+      } else if (outcome.status === "success") {
         setNotice({
           kind: "ok",
-          text: t(lang, "status.done", { n: outcome.exportedCount, sec }),
+          text: t(curLang, "status.done", { n: outcome.exportedCount, sec }),
           openPath: outcome.openPath,
           failures: outcome.failures,
           notices: outcome.notices,
         });
       } else {
         let text: string;
-        if (outcome.exportedCount === 0 && outcome.failedCount === 0 && !outcome.firstFailureMessage) {
-          text = t(lang, "status.export_zero");
+        if (
+          outcome.exportedCount === 0 &&
+          outcome.failedCount === 0 &&
+          !outcome.firstFailureMessage
+        ) {
+          text = t(curLang, "status.export_zero");
         } else if (outcome.firstFailureMessage) {
-          text = t(lang, "status.export_error_msg", {
+          text = t(curLang, "status.export_error_msg", {
             exported: outcome.exportedCount,
             failed: outcome.failedCount,
             msg: outcome.firstFailureMessage,
           });
         } else {
-          text = t(lang, "status.export_error", {
+          text = t(curLang, "status.export_error", {
             exported: outcome.exportedCount,
             failed: outcome.failedCount,
           });
@@ -790,13 +1021,23 @@ export default function App() {
         }
       }
     } catch (err) {
+      if (cancelRequestedRef.current && checkingConflicts) {
+        setNotice({
+          kind: "neutral",
+          text: t(langRef.current, "status.cancelled", { n: 0 }),
+        });
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       setNotice({ kind: "err", text: msg });
       if (isDocumentChangedError(msg)) {
         void refreshConnection(activeTarget, undefined, { clearSelection: true });
       }
     } finally {
-      setExporting(false);
+      exportIdRef.current = null;
+      cancelRequestedRef.current = false;
+      setStopping(false);
+      setExportPhaseSync("idle");
     }
   };
 
@@ -885,11 +1126,6 @@ export default function App() {
     void windowStartDragging();
   };
 
-  const activeTargetObj = useMemo(
-    () => targets.find((x) => `pid:${x.meta.pid}` === activeTarget) ?? targets[0] ?? null,
-    [targets, activeTarget]
-  );
-
   const docDisplay = catalog?.document
     ? catalog.document
     : activeTargetObj?.live_active_document
@@ -910,6 +1146,15 @@ export default function App() {
   };
 
   const statusLine = useMemo(() => {
+    if (exportActive) {
+      if (stopping) {
+        return { kind: "muted" as const, text: t(lang, "status.stopping") };
+      }
+      if (exportPhase === "checking") {
+        return { kind: "muted" as const, text: t(lang, "status.checking") };
+      }
+      return { kind: "muted" as const, text: t(lang, "action.exporting") };
+    }
     if (notice) return notice;
     if (connError) return { kind: "err" as const, text: connError };
     if (activeFormats.length === 0) {
@@ -933,6 +1178,9 @@ export default function App() {
       text: selectedText,
     };
   }, [
+    exportActive,
+    stopping,
+    exportPhase,
     notice,
     connError,
     activeFormats.length,
@@ -963,6 +1211,7 @@ export default function App() {
               <button
                 type="button"
                 className="doc-btn"
+                disabled={exportBusy}
                 onClick={() => setTargetMenuOpen((o) => !o)}
                 title={docDisplay}
               >
@@ -1007,6 +1256,7 @@ export default function App() {
           <button
             type="button"
             className="icon-btn"
+            disabled={exportBusy}
             title={t(lang, "title.refresh")}
             onClick={() => void refreshConnection()}
           >
@@ -1203,6 +1453,7 @@ export default function App() {
           <button
             type="button"
             className={`scope-btn ${preset.scope === "sheets" ? "active" : ""}`}
+            disabled={exportBusy}
             onClick={() => handleSelectScope("sheets")}
           >
             {t(lang, "tab.sheets")}
@@ -1211,6 +1462,7 @@ export default function App() {
           <button
             type="button"
             className={`scope-btn ${preset.scope === "views" ? "active" : ""}`}
+            disabled={exportBusy}
             onClick={() => handleSelectScope("views")}
           >
             {t(lang, "tab.views")}
@@ -1219,6 +1471,7 @@ export default function App() {
           <button
             type="button"
             className={`scope-btn ${preset.scope === "schedules" ? "active" : ""}`}
+            disabled={exportBusy}
             onClick={() => handleSelectScope("schedules")}
           >
             {t(lang, "tab.schedules")}
@@ -1242,6 +1495,7 @@ export default function App() {
             <button
               type="button"
               className="preset-btn"
+              disabled={exportBusy}
               onClick={() => setPresetMenuOpen((o) => !o)}
               title={preset.source_path ?? preset.name}
             >
@@ -2356,7 +2610,7 @@ export default function App() {
       )}
 
       {/* 7. Progress + Calm Footer */}
-      {exporting && (
+      {exportActive && (
         <div className="progress-bar">
           <div className="progress-fill" />
         </div>
@@ -2366,6 +2620,7 @@ export default function App() {
         <button
           type="button"
           className="dest-btn"
+          disabled={exportBusy}
           title={outDir || t(lang, "dest.tip")}
           onClick={() => void handlePickOutDir()}
         >
@@ -2376,17 +2631,23 @@ export default function App() {
         <div className="footer-right">
           <span
             className={`summary-txt ${
-              statusLine.kind === "err" ? "err" : statusLine.kind === "ok" ? "ok" : ""
-            } ${hasReportDetails ? "clickable" : ""}`}
+              statusLine.kind === "err"
+                ? "err"
+                : statusLine.kind === "ok"
+                ? "ok"
+                : statusLine.kind === "neutral"
+                ? "neutral"
+                : ""
+            } ${hasReportDetails && !exportActive ? "clickable" : ""}`}
             title={statusLine.text}
             onClick={() => {
-              if (hasReportDetails) setReportExpanded((o) => !o);
+              if (hasReportDetails && !exportActive) setReportExpanded((o) => !o);
             }}
           >
             {statusLine.text}
           </span>
 
-          {hasReportDetails && (
+          {hasReportDetails && !exportActive && (
             <button
               type="button"
               className="link-btn"
@@ -2400,7 +2661,7 @@ export default function App() {
             </button>
           )}
 
-          {notice?.openPath && (
+          {notice?.openPath && !exportActive && (
             <button
               type="button"
               className="link-btn"
@@ -2411,16 +2672,125 @@ export default function App() {
           )}
 
           <button
+            ref={exportBtnRef}
             type="button"
-            className="btn-primary"
-            disabled={!canExport}
-            onClick={() => void handleExport()}
+            className={`btn-action ${exportActive ? "btn-cancel" : "btn-primary"}`}
+            disabled={exportActive ? cancelBtnState.disabled : !canExport}
+            title={
+              exportActive && cancelBtnState.needsBridgeUpdate
+                ? t(lang, "action.cancel_bridge_tip")
+                : undefined
+            }
+            onClick={() => {
+              if (exportActive) handleCancelClick();
+              else void handleExport();
+            }}
           >
-            <Download size={13} strokeWidth={1.8} />
-            <span>{exporting ? t(lang, "action.exporting") : t(lang, "action.export")}</span>
+            <span className="btn-action-face">
+              {exportActive ? (
+                cancelBtnState.label === "stopping" ? (
+                  <>
+                    <RefreshCw size={12.5} strokeWidth={1.7} className="spin" />
+                    <span>{t(lang, "action.stopping")}</span>
+                  </>
+                ) : (
+                  <>
+                    <X size={13} strokeWidth={1.8} />
+                    <span>{t(lang, "action.cancel")}</span>
+                  </>
+                )
+              ) : (
+                <>
+                  <Download size={13} strokeWidth={1.8} />
+                  <span>{t(lang, "action.export")}</span>
+                </>
+              )}
+            </span>
+            <span className="btn-action-sizer" aria-hidden="true">
+              <Download size={13} strokeWidth={1.8} />
+              <span>{t(lang, "action.export")}</span>
+            </span>
+            <span className="btn-action-sizer" aria-hidden="true">
+              <X size={13} strokeWidth={1.8} />
+              <span>{t(lang, "action.cancel")}</span>
+            </span>
+            <span className="btn-action-sizer" aria-hidden="true">
+              <RefreshCw size={12.5} strokeWidth={1.7} />
+              <span>{t(lang, "action.stopping")}</span>
+            </span>
           </button>
         </div>
       </footer>
+
+      {conflictPrompt && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) resolveConflictPrompt("cancel");
+          }}
+        >
+          <div
+            ref={modalRef}
+            className="modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="conflict-dialog-title"
+            aria-describedby="conflict-dialog-desc"
+          >
+            <h2 id="conflict-dialog-title" className="modal-title">
+              {t(lang, "conflict.title")}
+            </h2>
+            <p id="conflict-dialog-desc" className="modal-desc">
+              {conflictPrompt.planned_count >= conflictPrompt.existing.length &&
+              conflictPrompt.planned_count > 0
+                ? t(lang, "conflict.desc", {
+                    existing: conflictPrompt.existing.length,
+                    planned: conflictPrompt.planned_count,
+                  })
+                : t(lang, "conflict.desc_count", {
+                    existing: conflictPrompt.existing.length,
+                  })}
+            </p>
+            <ul className="modal-file-list">
+              {conflictPrompt.existing.map((fullPath, idx) => (
+                <li key={`${fullPath}-${idx}`} className="modal-file-item" title={fullPath}>
+                  {basename(fullPath)}
+                </li>
+              ))}
+            </ul>
+            {!conflictPrompt.can_rename && (
+              <p className="modal-note">{t(lang, "conflict.bridge_note")}</p>
+            )}
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn-secondary btn-replace"
+                onClick={() => resolveConflictPrompt("replace")}
+              >
+                {t(lang, "conflict.replace")}
+              </button>
+              <button
+                ref={modalCancelBtnRef}
+                type="button"
+                className="btn-secondary"
+                onClick={() => resolveConflictPrompt("cancel")}
+              >
+                {t(lang, "conflict.cancel")}
+              </button>
+              <button
+                ref={modalRenameBtnRef}
+                type="button"
+                className="btn-primary"
+                disabled={!conflictPrompt.can_rename}
+                title={!conflictPrompt.can_rename ? t(lang, "conflict.bridge_note") : undefined}
+                onClick={() => resolveConflictPrompt("rename")}
+              >
+                {t(lang, "conflict.rename")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
