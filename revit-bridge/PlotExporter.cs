@@ -1070,18 +1070,20 @@ namespace Bimplot.RevitBridge
             string tempDir = CreateTempDir("dwg");
             try
             {
-                bool ok = doc.Export(tempDir, "out", new List<ElementId> { viewId }, opts);
-                var dwgs = Directory.GetFiles(tempDir, "*.dwg")
-                    .OrderByDescending(f => new FileInfo(f).Length)
-                    .ToList();
+                // Revit names the xrefs after the exported file and links them by name, so export
+                // under the final name: the links stay valid and xrefs of different sheets cannot collide.
+                string stem = Path.GetFileNameWithoutExtension(destPath);
+                bool ok = doc.Export(tempDir, stem, new List<ElementId> { viewId }, opts);
+                var dwgs = Directory.GetFiles(tempDir, "*.dwg").ToList();
                 if (!ok || dwgs.Count == 0)
                     throw new InvalidOperationException("Revit DWG export did not produce a DWG.");
-                CopyToDest(dwgs[0], destPath);
+                string mainDwg = FileNaming.PickMainDwg(dwgs, stem);
+                CopyToDest(mainDwg, destPath);
 
                 if (!opts.MergedViews && dwgs.Count > 1)
                 {
                     var destDir = Path.GetDirectoryName(destPath);
-                    foreach (var xref in dwgs.Skip(1))
+                    foreach (var xref in dwgs.Where(f => f != mainDwg))
                     {
                         string xrefName = Path.GetFileName(xref);
                         string xrefDest = Path.Combine(destDir, xrefName);
@@ -1096,6 +1098,18 @@ namespace Bimplot.RevitBridge
                         }
                         CopyToDest(xref, xrefDest);
                     }
+                }
+                // Images on the sheet (logos, planting, scans) stay separate files that the DWG links by
+                // name. They cannot be renamed, and sheets of one model share them.
+                foreach (var image in Directory.GetFiles(tempDir).Where(FileNaming.IsDwgLinkedImage))
+                {
+                    string imageName = Path.GetFileName(image);
+                    string imageDest = Path.Combine(Path.GetDirectoryName(destPath), imageName);
+                    if (reserver.TryReserveExact(imageDest))
+                        CopyToDest(image, imageDest);
+                    else if (!FileNaming.SameContent(image, imageDest))
+                        AddWarn(warnings, "dwg_export",
+                            $"'{viewName}' links the image '{imageName}', but a different file with that name is already in the folder and was kept.");
                 }
                 if (!cleanupPcp)
                 {

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -362,6 +363,40 @@ namespace Bimplot.RevitBridge
             }
 
             return results;
+        }
+
+        /// <summary>
+        /// The sheet or view itself among the files of one DWG export. Its xrefs are named
+        /// "&lt;stem&gt;-...", and an xref is often larger than the sheet, so size says nothing.
+        /// </summary>
+        public static string PickMainDwg(IReadOnlyList<string> files, string stem)
+        {
+            string shortest = null;
+            foreach (string file in files)
+            {
+                string name = Path.GetFileNameWithoutExtension(file);
+                if (string.Equals(name, stem, StringComparison.OrdinalIgnoreCase))
+                    return file;
+                if (shortest == null || name.Length < Path.GetFileNameWithoutExtension(shortest).Length)
+                    shortest = file;
+            }
+            return shortest;
+        }
+
+        /// <summary>Everything Revit writes beside a DWG except drawings and plot settings.</summary>
+        public static bool IsDwgLinkedImage(string file)
+        {
+            string ext = Path.GetExtension(file);
+            return !string.Equals(ext, ".dwg", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(ext, ".pcp", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool SameContent(string a, string b)
+        {
+            var fa = new FileInfo(a);
+            var fb = new FileInfo(b);
+            return fa.Exists && fb.Exists && fa.Length == fb.Length
+                && File.ReadAllBytes(a).SequenceEqual(File.ReadAllBytes(b));
         }
 
         public static string ResolveZipPath(

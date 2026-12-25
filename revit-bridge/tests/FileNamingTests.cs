@@ -82,6 +82,38 @@ namespace Bimplot.RevitBridge.Tests
         }
 
         [Fact]
+        public void PickMainDwg_PrefersTheSheetOverItsXrefs()
+        {
+            var files = new[] { "/t/A101-Site-rvt-1-L1.dwg", "/t/A101.dwg", "/t/A101-View-1.dwg" };
+            Assert.Equal("/t/A101.dwg", FileNaming.PickMainDwg(files, "A101"));
+            // Revit may adjust the requested name; the sheet still has the shortest one.
+            Assert.Equal("/t/A101.dwg", FileNaming.PickMainDwg(files, "A101.rev"));
+        }
+
+        [Fact]
+        public void DwgLinkedImages_AreRecognisedAndComparedByContent()
+        {
+            Assert.True(FileNaming.IsDwgLinkedImage("/t/Model-logo-1.tif"));
+            Assert.True(FileNaming.IsDwgLinkedImage("/t/Model-shrub-2.PNG"));
+            Assert.False(FileNaming.IsDwgLinkedImage("/t/A101.DWG"));
+            Assert.False(FileNaming.IsDwgLinkedImage("/t/A101.pcp"));
+
+            string dir = Path.Combine(Path.GetTempPath(), "bimplot-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                string a = Path.Combine(dir, "a.png"), b = Path.Combine(dir, "b.png"), c = Path.Combine(dir, "c.png");
+                File.WriteAllBytes(a, new byte[] { 1, 2, 3 });
+                File.WriteAllBytes(b, new byte[] { 1, 2, 3 });
+                File.WriteAllBytes(c, new byte[] { 1, 2, 4 });
+                Assert.True(FileNaming.SameContent(a, b));
+                Assert.False(FileNaming.SameContent(a, c));
+                Assert.False(FileNaming.SameContent(a, Path.Combine(dir, "missing.png")));
+            }
+            finally { Directory.Delete(dir, true); }
+        }
+
+        [Fact]
         public void DeterministicSort_OrdersNaturalThenHostBeforeLinkThenLinkNameThenId()
         {
             var items = new List<NamingDescriptor>
