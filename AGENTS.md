@@ -20,6 +20,16 @@ If you cannot open that file, follow the short version:
 The same rules apply to `README.md`, the first page visitors see on GitHub. Keep it short and say what becomes easier.
 Technical details go to `docs/commands.md` (formats, commands), `docs/development.md` (architecture, build) and the agent skill.
 
+## Pull requests
+
+Every PR into `main` from a branch of this repository is reviewed automatically by a separate agent.
+
+- Do not merge your own PR. The reviewer merges it when the review and CI pass.
+- If the reviewer sends findings, fix them on the same branch and push. The push starts a new review.
+  If a finding is wrong, explain why in the PR.
+- Drafts are not reviewed. Mark the PR ready when it is finished.
+- A PR that changes `README.md` waits for the maintainer after the review.
+
 ## Agent skill
 
 `skill/SKILL.md` is the source for `https://archplusplus.com/bimplot/skill.md`. The site copy does not update itself.
