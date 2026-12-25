@@ -120,7 +120,6 @@
         "export_2d_elements": { "type": "boolean", "default": true },
         "ifc_common_psets": { "type": "boolean", "default": true },
         "include_site_elevation": { "type": "boolean", "default": true },
-        "store_ifc_guid": { "type": "boolean", "default": false },
         "revit_psets": { "type": "boolean", "default": false },
         "base_quantities": { "type": "boolean", "default": false }
       }

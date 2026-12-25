@@ -17,9 +17,11 @@ description: >-
 
 ```powershell
 bimplot targets --json
-bimplot list --target 2026 --json
-bimplot list --target 2026 --include-links --json
+bimplot list --target pid:12345 --json
+bimplot list --target pid:12345 --include-links --json
 ```
+
+When only one Revit session is open, `--target` is optional. When several Revit sessions are open, or several sessions share the same Revit year, omitting `--target` or passing only the year fails and lists each session (`pid`, year, document). Pass `--target pid:<n>` to pick the exact session.
 
 `bimplot list --json` returns real sheets (with `id`, `number`, `name`, `paper`, `section`, `revision`), printable views, schedules (`id`, `name`, `category`, `rows`), `dwg_setups`, `views_3d`, and `phases`. Always inspect `list --json` before picking `dwg.setup`, `ifc.view`, `ifc.phase`, or `--ids`.
 
@@ -75,6 +77,8 @@ ifc:
   export_2d_elements: true
   ifc_common_psets: true
   include_site_elevation: true
+  # Note: store_ifc_guid was removed; bimplot never modifies the Revit model.
+  # Legacy presets that still contain store_ifc_guid load cleanly and ignore it.
 schedules:
   single_workbook: true
   delimiter: ";" # ";" | "," | "\t"
@@ -86,21 +90,28 @@ schedules:
 
 ## 3. Headless Batch Export (Read-Only Safe)
 
-Always run `--plan --json` first to verify resolved filenames and zero collisions before writing files:
+Always run `--plan --json` first to verify resolved filenames before writing files:
 
 ```powershell
 # List discovered user & project presets
 bimplot presets --json
 
 # Dry-run plan (sheets / views / IFC)
-bimplot export --target 2026 --profile issue-pd --out D:\BIM\OUT\2026-12-16 --plan --json
+bimplot export --target pid:12345 --profile issue-pd --out D:\BIM\OUT\2026-12-16 --plan --json
 
 # Execute full export or specific Revit ElementIds
-bimplot export --target 2026 --profile D:\Project\.bimplot\presets\custom.yaml --ids 869612,779980 --out D:\BIM\OUT\2026-12-16 --json
+bimplot export --target pid:12345 --profile D:\Project\.bimplot\presets\custom.yaml --ids 869612,779980 --out D:\BIM\OUT\2026-12-16 --json
 
 # Export Revit schedules directly to native XLSX / CSV / TXT / MD (pure Rust, zero Excel)
-bimplot export --target 2026 --profile schedules.yaml --out D:\BIM\OUT\schedules --json
+bimplot export --target pid:12345 --profile schedules.yaml --out D:\BIM\OUT\schedules --json
 ```
+
+### Exit codes, failures and filenames
+
+- **Exit codes**: `0` on full success or `--plan` dry run; `1` on errors, when `--ids` matches nothing, or when any item fails (`failed_count > 0`).
+- **Failures and notices**: in text mode, failures and notices print to `stderr`. With `--json`, `stdout` receives one JSON document with `ok` (`false` when `failed_count > 0`), `failed_count`, `failures` (`[{"format","message"}]`), and `notices` (`string[]`).
+- **Automatic `_2` suffixes**: colliding filenames within one run (including schedules whose sanitized names match case-insensitively) get automatic `_2`, `_3`, ... suffixes instead of overwriting earlier files.
+- **Relative `--out`**: relative output paths are resolved against the caller's current directory before being sent to Revit.
 
 ## 4. Self-Update
 

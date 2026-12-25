@@ -5,7 +5,10 @@ pub mod schedules;
 pub mod update;
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use pipe::{call_pipe, probe_targets, resolve_target, LiveTarget};
+use pipe::{
+    call_long_export, call_pipe, extract_warnings, finalize_batch_export_response, probe_targets,
+    resolve_target, ExpectedDocument, LiveTarget,
+};
 use presets::{
     list_presets, load_preset_from_path, preset_to_rpc_params, save_user_preset, watch_dirs,
     write_preset_to_path, ExportPreset,
@@ -131,12 +134,18 @@ async fn run_batch_export(
     preset: ExportPreset,
     out_dir: String,
     selected_ids: Vec<i64>,
+    expected_document: Option<ExpectedDocument>,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let t = resolve_target(target.as_deref())?;
-        let params = preset_to_rpc_params(&preset, &out_dir, &selected_ids, false);
-        let resp = call_pipe(&t.meta.pipe_name, "batch_export", params, 600000)?;
-        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+        let mut params = preset_to_rpc_params(&preset, &out_dir, &selected_ids, false);
+        if let Some(doc) = expected_document {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("expected_document".to_string(), json!(doc));
+            }
+        }
+        let resp = call_long_export(&t.meta.pipe_name, "batch_export", params)?;
+        Ok(finalize_batch_export_response(&resp))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -148,15 +157,17 @@ async fn run_schedules_export(
     preset: ExportPreset,
     out_dir: String,
     selected_ids: Vec<i64>,
+    expected_document: Option<ExpectedDocument>,
 ) -> Result<ScheduleExportResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let t = resolve_target(target.as_deref())?;
-        let resp = match call_pipe(
-            &t.meta.pipe_name,
-            "export_schedules_data",
-            json!({ "ids": selected_ids }),
-            60000,
-        ) {
+        let mut params = json!({ "ids": selected_ids });
+        if let Some(doc) = expected_document {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("expected_document".to_string(), json!(doc));
+            }
+        }
+        let resp = match call_long_export(&t.meta.pipe_name, "export_schedules_data", params) {
             Ok(r) => r,
             Err(err) => {
                 if (t.source_bridge == "bimmux" || t.source_bridge == "bimpipe")
@@ -178,14 +189,21 @@ async fn run_schedules_export(
             .unwrap_or(Value::Array(Vec::new()));
         let tables: Vec<ScheduleTable> = serde_json::from_value(scheds_val)
             .map_err(|e| format!("Failed parsing schedule data from Revit: {}", e))?;
-        export_schedules(
+        let mut result = export_schedules(
             &tables,
             &preset.schedule_formats,
             &preset.schedules,
             Path::new(&out_dir),
             preset.folder_by_format,
             preset.zip,
-        )
+        )?;
+        let (warn_failures, warn_notices) = extract_warnings(&resp);
+        if !warn_failures.is_empty() || !warn_notices.is_empty() {
+            result.failures.extend(warn_failures);
+            result.notices.extend(warn_notices);
+            result.failed_count = result.failures.len();
+        }
+        Ok(result)
     })
     .await
     .map_err(|e| e.to_string())?

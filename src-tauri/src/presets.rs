@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -150,7 +153,6 @@ pub struct IfcSettings {
     pub export_2d_elements: bool,
     pub ifc_common_psets: bool,
     pub include_site_elevation: bool,
-    pub store_ifc_guid: bool,
     pub revit_psets: bool,
     pub base_quantities: bool,
 }
@@ -172,7 +174,6 @@ impl Default for IfcSettings {
             export_2d_elements: true,
             ifc_common_psets: true,
             include_site_elevation: true,
-            store_ifc_guid: false,
             revit_psets: false,
             base_quantities: false,
         }
@@ -320,42 +321,275 @@ pub fn list_presets(doc_path: Option<&str>) -> Vec<ExportPreset> {
     out
 }
 
-pub fn load_preset_from_path(path: &Path) -> Result<ExportPreset, String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("Failed reading '{}': {}", path.display(), e))?;
-    let clean = raw.trim_start_matches('\u{FEFF}');
-    if path.extension().and_then(|s| s.to_str()) == Some("json") {
-        serde_json::from_str(clean).map_err(|e| format!("Invalid preset JSON '{}': {}", path.display(), e))
-    } else {
-        serde_yaml_ng::from_str(clean).map_err(|e| format!("Invalid preset YAML '{}': {}", path.display(), e))
-    }
+fn is_json_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|e| e.eq_ignore_ascii_case("json"))
+        .unwrap_or(false)
 }
 
+fn is_preset_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|e| {
+            e.eq_ignore_ascii_case("yaml")
+                || e.eq_ignore_ascii_case("yml")
+                || e.eq_ignore_ascii_case("json")
+        })
+        .unwrap_or(false)
+}
+
+pub fn load_preset_from_path(path: &Path) -> Result<ExportPreset, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Failed reading '{}': {}", path.display(), e))?;
+    let clean = raw.trim_start_matches('\u{FEFF}');
+    let mut preset: ExportPreset = if is_json_path(path) {
+        serde_json::from_str(clean)
+            .map_err(|e| format!("Invalid preset JSON '{}': {}", path.display(), e))?
+    } else {
+        serde_yaml_ng::from_str(clean)
+            .map_err(|e| format!("Invalid preset YAML '{}': {}", path.display(), e))?
+    };
+    // Never trust source_path or origin persisted inside a preset file.
+    preset.source_path = None;
+    preset.origin = None;
+    Ok(preset)
+}
+
+static PRESET_TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+
 pub fn write_preset_to_path(preset: &ExportPreset, path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed creating '{}': {}", parent.display(), e))?;
-    }
     let mut clean = preset.clone();
     clean.source_path = None;
     clean.origin = None;
-    let yaml = serde_yaml_ng::to_string(&clean).map_err(|e| format!("Failed serializing preset YAML: {}", e))?;
-    fs::write(path, yaml).map_err(|e| format!("Failed writing '{}': {}", path.display(), e))
+
+    let content = if is_json_path(path) {
+        let mut s = serde_json::to_string_pretty(&clean)
+            .map_err(|e| format!("Failed serializing preset JSON: {}", e))?;
+        s.push('\n');
+        s
+    } else {
+        serde_yaml_ng::to_string(&clean)
+            .map_err(|e| format!("Failed serializing preset YAML: {}", e))?
+    };
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed creating '{}': {}", parent.display(), e))?;
+
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("preset");
+    let seq = PRESET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{}.{}.{}.tmp", fname, std::process::id(), seq));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = File::create(&tmp_path)
+            .map_err(|e| format!("Failed creating temporary preset '{}': {}", tmp_path.display(), e))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| format!("Failed writing temporary preset '{}': {}", tmp_path.display(), e))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed flushing temporary preset '{}': {}", tmp_path.display(), e))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed writing '{}': {}", path.display(), e));
+    }
+
+    Ok(())
+}
+
+fn is_project_preset_dir(canon_parent: &Path) -> bool {
+    let is_presets = canon_parent
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("presets"))
+        .unwrap_or(false);
+    if !is_presets {
+        return false;
+    }
+    canon_parent
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(|s| {
+            s.eq_ignore_ascii_case(".bimplot")
+                || s.eq_ignore_ascii_case(".bimmux")
+                || s.eq_ignore_ascii_case(".bimpipe")
+        })
+        .unwrap_or(false)
+}
+
+fn classify_allowed_preset_path(path: &Path, known_user_dirs: &[PathBuf]) -> Option<&'static str> {
+    if !is_preset_ext(path) {
+        return None;
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    path.file_name()?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return None;
+        }
+    }
+    let parent = path.parent()?;
+    let canon_parent = fs::canonicalize(parent).ok()?;
+    for dir in known_user_dirs {
+        if let Ok(canon_dir) = fs::canonicalize(dir) {
+            if canon_dir == canon_parent {
+                return Some("user");
+            }
+        }
+    }
+    if is_project_preset_dir(&canon_parent) {
+        return Some("project");
+    }
+    None
 }
 
 pub fn save_user_preset(preset: &ExportPreset) -> Result<ExportPreset, String> {
-    let slug = slugify(if preset.id.trim().is_empty() { &preset.name } else { &preset.id });
-    let target = if let Some(ref existing) = preset.source_path {
-        let p = PathBuf::from(existing);
-        if p.exists() { p } else { user_presets_dir().join(format!("{}.yaml", slug)) }
+    save_user_preset_in(
+        preset,
+        &[user_presets_dir(), bimmux_presets_dir(), bimpipe_presets_dir()],
+    )
+}
+
+pub fn save_user_preset_in(
+    preset: &ExportPreset,
+    known_user_dirs: &[PathBuf],
+) -> Result<ExportPreset, String> {
+    let user_dir = known_user_dirs
+        .first()
+        .ok_or_else(|| "No user preset directory configured.".to_string())?;
+
+    let has_id = !preset.id.trim().is_empty();
+    let existing_target = if has_id {
+        preset
+            .source_path
+            .as_deref()
+            .map(Path::new)
+            .filter(|p| p.exists())
+            .and_then(|p| {
+                classify_allowed_preset_path(p, known_user_dirs)
+                    .map(|origin| (p.to_path_buf(), origin))
+            })
     } else {
-        user_presets_dir().join(format!("{}.yaml", slug))
+        None
     };
 
+    if let Some((target, origin)) = existing_target {
+        let mut saved = preset.clone();
+        saved.id = preset.id.trim().to_string();
+        write_preset_to_path(&saved, &target)?;
+        saved.source_path = Some(target.to_string_lossy().to_string());
+        saved.origin = Some(origin.to_string());
+        return Ok(saved);
+    }
+
+    fs::create_dir_all(user_dir)
+        .map_err(|e| format!("Failed creating '{}': {}", user_dir.display(), e))?;
+
+    let mut used_ids: HashSet<String> = HashSet::new();
+    let mut used_stems: HashSet<String> = HashSet::new();
+    for (idx, dir) in known_user_dirs.iter().enumerate() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !is_preset_ext(&p) {
+                continue;
+            }
+            if idx == 0 {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    used_stems.insert(stem.to_ascii_lowercase());
+                }
+            }
+            if let Ok(existing) = load_preset_from_path(&p) {
+                if !existing.id.trim().is_empty() {
+                    used_ids.insert(existing.id.trim().to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    let base = slugify(if preset.id.trim().is_empty() {
+        &preset.name
+    } else {
+        &preset.id
+    });
+    let mut cand = base.clone();
+    let mut n = 2usize;
+    while used_ids.contains(&cand.to_ascii_lowercase())
+        || used_stems.contains(&cand.to_ascii_lowercase())
+        || user_dir.join(format!("{}.yaml", cand)).exists()
+        || user_dir.join(format!("{}.yml", cand)).exists()
+        || user_dir.join(format!("{}.json", cand)).exists()
+    {
+        cand = format!("{}-{}", base, n);
+        n += 1;
+    }
+
+    let target = user_dir.join(format!("{}.yaml", cand));
     let mut saved = preset.clone();
-    saved.id = slug;
+    saved.id = cand;
     write_preset_to_path(&saved, &target)?;
     saved.source_path = Some(target.to_string_lossy().to_string());
     saved.origin = Some("user".to_string());
     Ok(saved)
+}
+
+fn transliterate_cyrillic(ch: char) -> Option<&'static str> {
+    match ch {
+        'А' | 'а' => Some("a"),
+        'Б' | 'б' => Some("b"),
+        'В' | 'в' => Some("v"),
+        'Г' | 'г' => Some("g"),
+        'Д' | 'д' => Some("d"),
+        'Е' | 'е' => Some("e"),
+        'Ё' | 'ё' => Some("yo"),
+        'Ж' | 'ж' => Some("zh"),
+        'З' | 'з' => Some("z"),
+        'И' | 'и' => Some("i"),
+        'Й' | 'й' => Some("y"),
+        'К' | 'к' => Some("k"),
+        'Л' | 'л' => Some("l"),
+        'М' | 'м' => Some("m"),
+        'Н' | 'н' => Some("n"),
+        'О' | 'о' => Some("o"),
+        'П' | 'п' => Some("p"),
+        'Р' | 'р' => Some("r"),
+        'С' | 'с' => Some("s"),
+        'Т' | 'т' => Some("t"),
+        'У' | 'у' => Some("u"),
+        'Ф' | 'ф' => Some("f"),
+        'Х' | 'х' => Some("kh"),
+        'Ц' | 'ц' => Some("ts"),
+        'Ч' | 'ч' => Some("ch"),
+        'Ш' | 'ш' => Some("sh"),
+        'Щ' | 'щ' => Some("shch"),
+        'Ъ' | 'ъ' => Some(""),
+        'Ы' | 'ы' => Some("y"),
+        'Ь' | 'ь' => Some(""),
+        'Э' | 'э' => Some("e"),
+        'Ю' | 'ю' => Some("yu"),
+        'Я' | 'я' => Some("ya"),
+        'І' | 'і' => Some("i"),
+        'Ї' | 'ї' => Some("yi"),
+        'Є' | 'є' => Some("ye"),
+        'Ґ' | 'ґ' => Some("g"),
+        'Ў' | 'ў' => Some("u"),
+        _ => None,
+    }
 }
 
 pub fn slugify(raw: &str) -> String {
@@ -363,19 +597,21 @@ pub fn slugify(raw: &str) -> String {
     for ch in raw.trim().chars() {
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_lowercase());
-        } else if (ch == '-' || ch == '_' || ch.is_whitespace())
-            && !out.ends_with('-')
-            && !out.is_empty()
-        {
+        } else if let Some(tr) = transliterate_cyrillic(ch) {
+            out.push_str(tr);
+        } else if !out.ends_with('-') && !out.is_empty() {
             out.push('-');
         }
     }
     let trimmed = out.trim_matches('-');
     if trimmed.is_empty() {
-        format!("preset-{}", std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(1))
+        format!(
+            "preset-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(1)
+        )
     } else {
         trimmed.to_string()
     }
@@ -453,7 +689,6 @@ pub fn preset_to_rpc_params(preset: &ExportPreset, out_dir: &str, selected_ids: 
                 "export_2d_elements": preset.ifc.export_2d_elements,
                 "ifc_common_psets": preset.ifc.ifc_common_psets,
                 "include_site_elevation": preset.ifc.include_site_elevation,
-                "store_ifc_guid": preset.ifc.store_ifc_guid,
                 "revit_psets": preset.ifc.revit_psets,
                 "base_quantities": preset.ifc.base_quantities
             },
@@ -474,6 +709,21 @@ pub fn preset_to_rpc_params(preset: &ExportPreset, out_dir: &str, selected_ids: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static PRESET_TEST_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    fn temp_root(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bimplot_preset_{}_{}_{}",
+            label,
+            std::process::id(),
+            PRESET_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn preset_yaml_roundtrip_and_rpc_mapping() {
@@ -493,12 +743,192 @@ mod tests {
         assert_eq!(rpc["formats"]["pdf"]["paper_format"], "A2");
         assert_eq!(rpc["naming"]["folder_by"], "{Format}");
         assert_eq!(rpc["formats"]["ifc"]["detail_level"], "low");
+        assert!(rpc["formats"]["ifc"].get("store_ifc_guid").is_none());
 
         // Verify Windows PowerShell UTF-8 BOM YAML loads cleanly
-        let tmp_bom = std::env::temp_dir().join(format!("bimplot_bom_{}.yaml", std::process::id()));
+        let root = temp_root("bom");
+        let tmp_bom = root.join("bom.yaml");
         fs::write(&tmp_bom, format!("\u{FEFF}{}", yaml)).unwrap();
         let from_bom = load_preset_from_path(&tmp_bom).unwrap();
-        let _ = fs::remove_file(&tmp_bom);
         assert_eq!(from_bom.pdf.paper_format, "A2");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn slugify_transliterates_cyrillic_distinctly() {
+        assert_eq!(slugify("ПД PDF"), "pd-pdf");
+        assert_eq!(slugify("РД PDF"), "rd-pdf");
+        assert_eq!(slugify("Щит/Ёлка"), "shchit-yolka");
+        assert_eq!(slugify("Объект №1"), "obekt-1");
+    }
+
+    #[test]
+    fn saving_new_or_imported_presets_never_overwrites_existing() {
+        let root = temp_root("no_overwrite");
+        let user_dir = root.join("bimplot").join("presets");
+        let bimmux_dir = root.join("bimmux").join("presets");
+        let bimpipe_dir = root.join("bimpipe").join("presets");
+        let dirs = vec![user_dir.clone(), bimmux_dir, bimpipe_dir];
+
+        // 1. Two Cyrillic presets with empty id get distinct transliterated files
+        let p1 = ExportPreset {
+            id: String::new(),
+            name: "ПД PDF".into(),
+            source_path: None,
+            ..Default::default()
+        };
+        let s1 = save_user_preset_in(&p1, &dirs).unwrap();
+        assert_eq!(s1.id, "pd-pdf");
+        assert_eq!(Path::new(s1.source_path.as_deref().unwrap()), user_dir.join("pd-pdf.yaml"));
+
+        let p2 = ExportPreset {
+            id: String::new(),
+            name: "РД PDF".into(),
+            source_path: None,
+            ..Default::default()
+        };
+        let s2 = save_user_preset_in(&p2, &dirs).unwrap();
+        assert_eq!(s2.id, "rd-pdf");
+        assert_eq!(Path::new(s2.source_path.as_deref().unwrap()), user_dir.join("rd-pdf.yaml"));
+
+        // 2. Duplicate new preset name gets -2 suffix instead of replacing pd-pdf.yaml
+        let s3 = save_user_preset_in(&p1, &dirs).unwrap();
+        assert_eq!(s3.id, "pd-pdf-2");
+        assert_eq!(Path::new(s3.source_path.as_deref().unwrap()), user_dir.join("pd-pdf-2.yaml"));
+
+        // 3. Importing a preset with an already-taken id gets -3 suffix
+        let imported = ExportPreset {
+            id: "pd-pdf".into(),
+            name: "Imported PD".into(),
+            source_path: None,
+            ..Default::default()
+        };
+        let s4 = save_user_preset_in(&imported, &dirs).unwrap();
+        assert_eq!(s4.id, "pd-pdf-3");
+        assert!(user_dir.join("pd-pdf.yaml").exists());
+        assert!(user_dir.join("pd-pdf-2.yaml").exists());
+        assert!(user_dir.join("pd-pdf-3.yaml").exists());
+
+        // 4. Updating an existing preset (id + valid source_path) updates in place
+        let mut edited = s1.clone();
+        edited.name = "ПД PDF Updated".into();
+        let s1_updated = save_user_preset_in(&edited, &dirs).unwrap();
+        assert_eq!(s1_updated.id, "pd-pdf");
+        assert_eq!(s1_updated.source_path, s1.source_path);
+        let reloaded = load_preset_from_path(&user_dir.join("pd-pdf.yaml")).unwrap();
+        assert_eq!(reloaded.name, "ПД PDF Updated");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loaded_files_ignore_source_path_and_save_restricts_write_location() {
+        let root = temp_root("security");
+        let user_dir = root.join("bimplot").join("presets");
+        let outside_file = root.join("outside.yaml");
+        fs::write(&outside_file, "SENTINEL_DO_NOT_OVERWRITE").unwrap();
+
+        let malicious_file = root.join("malicious.yaml");
+        fs::write(
+            &malicious_file,
+            format!(
+                "schema: export-preset.v1\nid: evil\nname: Evil\nsource_path: {}\norigin: project\n",
+                outside_file.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        // Reading from disk strips source_path and origin
+        let loaded = load_preset_from_path(&malicious_file).unwrap();
+        assert!(loaded.source_path.is_none());
+        assert!(loaded.origin.is_none());
+
+        // Even if UI/caller passes an arbitrary outside source_path, save refuses to overwrite it
+        let mut spoofed = loaded.clone();
+        spoofed.source_path = Some(outside_file.to_string_lossy().to_string());
+        let saved = save_user_preset_in(&spoofed, std::slice::from_ref(&user_dir)).unwrap();
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "SENTINEL_DO_NOT_OVERWRITE");
+        assert_eq!(
+            Path::new(saved.source_path.as_deref().unwrap()),
+            user_dir.join("evil.yaml")
+        );
+
+        // Nested subfolder under presets is also rejected
+        let nested = user_dir.join("sub").join("nested.yaml");
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        fs::write(&nested, "NESTED_SENTINEL").unwrap();
+        let nested_preset = ExportPreset {
+            id: "nested".into(),
+            source_path: Some(nested.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let saved_nested = save_user_preset_in(&nested_preset, std::slice::from_ref(&user_dir)).unwrap();
+        assert_eq!(fs::read_to_string(&nested).unwrap(), "NESTED_SENTINEL");
+        assert_eq!(
+            Path::new(saved_nested.source_path.as_deref().unwrap()),
+            user_dir.join("nested.yaml")
+        );
+
+        // Project .bimplot/presets/*.yaml IS allowed for in-place updates
+        let proj_dir = root.join("MyProject").join(".bimplot").join("presets");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let proj_file = proj_dir.join("project-pd.yaml");
+        write_preset_to_path(&ExportPreset::default(), &proj_file).unwrap();
+        let mut proj_preset = load_preset_from_path(&proj_file).unwrap();
+        proj_preset.id = "project-pd".into();
+        proj_preset.name = "Updated Project Preset".into();
+        proj_preset.source_path = Some(proj_file.to_string_lossy().to_string());
+        let saved_proj = save_user_preset_in(&proj_preset, std::slice::from_ref(&user_dir)).unwrap();
+        assert_eq!(saved_proj.origin.as_deref(), Some("project"));
+        assert_eq!(Path::new(saved_proj.source_path.as_deref().unwrap()), proj_file);
+        assert_eq!(load_preset_from_path(&proj_file).unwrap().name, "Updated Project Preset");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saving_json_preset_writes_valid_json_atomically_and_ignores_legacy_store_ifc_guid() {
+        let root = temp_root("json_legacy");
+        let user_dir = root.join("bimplot").join("presets");
+        fs::create_dir_all(&user_dir).unwrap();
+
+        let json_path = user_dir.join("legacy.json");
+        fs::write(
+            &json_path,
+            r#"{
+                "schema": "export-preset.v1",
+                "id": "legacy",
+                "name": "Legacy JSON",
+                "ifc": {
+                    "version": "IFC4RV",
+                    "store_ifc_guid": true
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut loaded = load_preset_from_path(&json_path).unwrap();
+        assert_eq!(loaded.id, "legacy");
+        assert_eq!(loaded.ifc.version, "IFC4RV");
+
+        loaded.name = "Legacy JSON Updated".into();
+        loaded.source_path = Some(json_path.to_string_lossy().to_string());
+        let saved = save_user_preset_in(&loaded, std::slice::from_ref(&user_dir)).unwrap();
+        assert_eq!(Path::new(saved.source_path.as_deref().unwrap()), json_path);
+
+        let raw = fs::read_to_string(&json_path).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).expect("saved .json preset must be valid JSON");
+        assert_eq!(parsed["name"], json!("Legacy JSON Updated"));
+        assert!(parsed["ifc"].get("store_ifc_guid").is_none());
+
+        // No leftover .tmp files in directory
+        let leftovers: Vec<_> = fs::read_dir(&user_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
