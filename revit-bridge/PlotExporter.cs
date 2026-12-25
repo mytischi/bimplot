@@ -5,8 +5,6 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Security.Cryptography;
-using System.Text;
-using System.Text.RegularExpressions;
 using Autodesk.Revit.DB;
 
 namespace Bimplot.RevitBridge
@@ -36,23 +34,6 @@ namespace Bimplot.RevitBridge
             public string Orientation { get; set; }
             public FamilyInstance TitleBlock { get; set; }
         }
-
-        private static readonly Regex TokenRx = new Regex(@"\{([^{}]+)\}", RegexOptions.Compiled);
-        private static readonly Regex NatChunkRx = new Regex(@"(\d+|\D+)", RegexOptions.Compiled);
-
-        private static readonly Dictionary<char, string> TranslitMap = new Dictionary<char, string>
-        {
-            ['А'] = "A", ['Б'] = "B", ['В'] = "V", ['Г'] = "G", ['Д'] = "D", ['Е'] = "E", ['Ё'] = "Yo",
-            ['Ж'] = "Zh", ['З'] = "Z", ['И'] = "I", ['Й'] = "Y", ['К'] = "K", ['Л'] = "L", ['М'] = "M",
-            ['Н'] = "N", ['О'] = "O", ['П'] = "P", ['Р'] = "R", ['С'] = "S", ['Т'] = "T", ['У'] = "U",
-            ['Ф'] = "F", ['Х'] = "Kh", ['Ц'] = "Ts", ['Ч'] = "Ch", ['Ш'] = "Sh", ['Щ'] = "Shch",
-            ['Ъ'] = "", ['Ы'] = "Y", ['Ь'] = "", ['Э'] = "E", ['Ю'] = "Yu", ['Я'] = "Ya",
-            ['а'] = "a", ['б'] = "b", ['в'] = "v", ['г'] = "g", ['д'] = "d", ['е'] = "e", ['ё'] = "yo",
-            ['ж'] = "zh", ['з'] = "z", ['и'] = "i", ['й'] = "y", ['к'] = "k", ['л'] = "l", ['м'] = "m",
-            ['н'] = "n", ['о'] = "o", ['п'] = "p", ['р'] = "r", ['с'] = "s", ['т'] = "t", ['у'] = "u",
-            ['ф'] = "f", ['х'] = "kh", ['ц'] = "ts", ['ч'] = "ch", ['ш'] = "sh", ['щ'] = "shch",
-            ['ъ'] = "", ['ы'] = "y", ['ь'] = "", ['э'] = "e", ['ю'] = "yu", ['я'] = "ya"
-        };
 
         public static Dictionary<string, object> BuildCatalog(Document doc, Dictionary<string, object> paramObj)
         {
@@ -150,7 +131,7 @@ namespace Bimplot.RevitBridge
                 .OfClass(typeof(ViewSheet))
                 .Cast<ViewSheet>()
                 .Where(s => !s.IsTemplate)
-                .OrderBy(s => s.SheetNumber ?? string.Empty, Comparer<string>.Create(NaturalCompare))
+                .OrderBy(s => s.SheetNumber ?? string.Empty, Comparer<string>.Create(FileNaming.NaturalCompare))
                 .ToList();
 
             foreach (var sh in allSheets)
@@ -239,8 +220,17 @@ namespace Bimplot.RevitBridge
 
         public static Dictionary<string, object> ExtractSchedulesData(Document doc, Dictionary<string, object> paramObj)
         {
+            var expectedDocObj = JsonCodec.GetObject(paramObj, "expected_document");
+            if (expectedDocObj != null)
+                DocumentMatcher.EnsureMatches(expectedDocObj, doc?.Title, doc?.PathName, hasActiveDocument: doc != null);
+
             if (doc == null)
                 throw new InvalidOperationException("No active Revit document is open.");
+
+            Units docUnits = null;
+            try { docUnits = doc.GetUnits(); } catch { }
+            string decimalSymbol = ResolveDecimalSymbol(docUnits);
+            string digitGroupingSymbol = ResolveDigitGroupingSymbol(docUnits);
 
             var explicitIds = new HashSet<long>();
             var idList = JsonCodec.GetList(paramObj, "ids");
@@ -261,6 +251,7 @@ namespace Bimplot.RevitBridge
                 var headers = new List<string>();
                 var rows = new List<List<string>>();
                 var totals = new List<string>();
+                int bodyColCount = -1;
 
                 if (table != null)
                 {
@@ -272,33 +263,37 @@ namespace Bimplot.RevitBridge
                     }
 
                     var body = table.GetSectionData(SectionType.Body);
-                    if (body != null && body.NumberOfRows > 0 && body.NumberOfColumns > 0)
+                    if (body != null)
                     {
-                        int r0 = body.FirstRowNumber;
-                        int rLast = body.LastRowNumber;
-                        int c0 = body.FirstColumnNumber;
-                        int cLast = body.LastColumnNumber;
-
-                        // Row 0 of Body is usually the column headers when ShowHeaders is enabled
-                        int dataStart = r0;
-                        if (vs.Definition != null && vs.Definition.ShowHeaders && r0 <= rLast)
+                        bodyColCount = body.NumberOfColumns;
+                        if (body.NumberOfRows > 0 && body.NumberOfColumns > 0)
                         {
-                            for (int c = c0; c <= cLast; c++)
-                                headers.Add((vs.GetCellText(SectionType.Body, r0, c) ?? string.Empty).Trim());
-                            dataStart = r0 + 1;
-                        }
+                            int r0 = body.FirstRowNumber;
+                            int rLast = body.LastRowNumber;
+                            int c0 = body.FirstColumnNumber;
+                            int cLast = body.LastColumnNumber;
 
-                        for (int r = dataStart; r <= rLast; r++)
-                        {
-                            var row = new List<string>();
-                            bool anyText = false;
-                            for (int c = c0; c <= cLast; c++)
+                            // Row 0 of Body is usually the column headers when ShowHeaders is enabled
+                            int dataStart = r0;
+                            if (vs.Definition != null && vs.Definition.ShowHeaders && r0 <= rLast)
                             {
-                                string cell = (vs.GetCellText(SectionType.Body, r, c) ?? string.Empty).Trim();
-                                if (!string.IsNullOrEmpty(cell)) anyText = true;
-                                row.Add(cell);
+                                for (int c = c0; c <= cLast; c++)
+                                    headers.Add((vs.GetCellText(SectionType.Body, r0, c) ?? string.Empty).Trim());
+                                dataStart = r0 + 1;
                             }
-                            if (anyText) rows.Add(row);
+
+                            for (int r = dataStart; r <= rLast; r++)
+                            {
+                                var row = new List<string>();
+                                bool anyText = false;
+                                for (int c = c0; c <= cLast; c++)
+                                {
+                                    string cell = (vs.GetCellText(SectionType.Body, r, c) ?? string.Empty).Trim();
+                                    if (!string.IsNullOrEmpty(cell)) anyText = true;
+                                    row.Add(cell);
+                                }
+                                if (anyText) rows.Add(row);
+                            }
                         }
                     }
 
@@ -310,15 +305,36 @@ namespace Bimplot.RevitBridge
                     }
                 }
 
-                outSchedules.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                List<string> columnKinds = null;
+                if (vs.Definition != null && bodyColCount >= 0)
+                {
+                    var kinds = new List<string>();
+                    foreach (var fieldId in vs.Definition.GetFieldOrder())
+                    {
+                        var field = vs.Definition.GetField(fieldId);
+                        if (field == null || field.IsHidden)
+                            continue;
+                        kinds.Add(ClassifyScheduleField(doc, field));
+                    }
+                    if (kinds.Count == bodyColCount)
+                        columnKinds = kinds;
+                }
+
+                var schedEntry = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["id"] = vs.Id.Value,
                     ["name"] = vs.Name ?? string.Empty,
                     ["title"] = title,
                     ["headers"] = headers,
                     ["rows"] = rows,
-                    ["totals"] = totals
-                });
+                    ["totals"] = totals,
+                    ["decimal_symbol"] = decimalSymbol,
+                    ["digit_grouping_symbol"] = digitGroupingSymbol
+                };
+                if (columnKinds != null)
+                    schedEntry["column_kinds"] = columnKinds;
+
+                outSchedules.Add(schedEntry);
             }
 
             return new Dictionary<string, object>(StringComparer.Ordinal)
@@ -328,11 +344,83 @@ namespace Bimplot.RevitBridge
             };
         }
 
+        private static string ResolveDecimalSymbol(Units units)
+        {
+            if (units == null) return ".";
+            switch (units.DecimalSymbol)
+            {
+                case DecimalSymbol.Comma: return ",";
+                case DecimalSymbol.Dot: return ".";
+                default: return ".";
+            }
+        }
+
+        private static string ResolveDigitGroupingSymbol(Units units)
+        {
+            if (units == null) return string.Empty;
+            switch (units.DigitGroupingSymbol)
+            {
+                case DigitGroupingSymbol.Dot: return ".";
+                case DigitGroupingSymbol.Comma: return ",";
+                case DigitGroupingSymbol.Space: return " ";
+                case DigitGroupingSymbol.Apostrophe: return "'";
+                default: return string.Empty;
+            }
+        }
+
+        private static bool IsNumericSpec(ForgeTypeId spec)
+        {
+            if (spec == null || spec.Empty()) return false;
+            if (UnitUtils.IsMeasurableSpec(spec)) return true;
+            if (spec.Equals(SpecTypeId.Number)) return true;
+            if (spec.Equals(SpecTypeId.Int.Integer)) return true;
+            if (spec.Equals(SpecTypeId.Int.NumberOfPoles)) return true;
+            return false;
+        }
+
+        private static string ClassifyScheduleField(Document doc, ScheduleField field)
+        {
+            if (field == null) return "text";
+            if (field.IsCombinedParameterField || field.FieldType == ScheduleFieldType.CombinedParameter)
+                return "text";
+            if (field.FieldType == ScheduleFieldType.Count || field.FieldType == ScheduleFieldType.HostCount)
+                return "number";
+
+            try
+            {
+                var spec = field.GetSpecTypeId();
+                if (IsNumericSpec(spec))
+                    return "number";
+            }
+            catch { }
+
+            try
+            {
+                var paramId = field.ParameterId;
+                if (paramId != null && paramId != ElementId.InvalidElementId && paramId.Value > 0)
+                {
+                    if (doc.GetElement(paramId) is ParameterElement pe)
+                    {
+                        var dataType = pe.GetDefinition()?.GetDataType();
+                        if (IsNumericSpec(dataType))
+                            return "number";
+                    }
+                }
+            }
+            catch { }
+
+            return "text";
+        }
+
         public static Dictionary<string, object> Execute(
             Document doc,
             Dictionary<string, object> paramObj,
             List<Dictionary<string, object>> warnings)
         {
+            var expectedDocObj = JsonCodec.GetObject(paramObj, "expected_document");
+            if (expectedDocObj != null)
+                DocumentMatcher.EnsureMatches(expectedDocObj, doc?.Title, doc?.PathName, hasActiveDocument: doc != null);
+
             if (doc == null)
                 throw new InvalidOperationException("No active Revit document is open.");
 
@@ -376,19 +464,27 @@ namespace Bimplot.RevitBridge
             if (!pdfOn && !dwgOn && !imgOn && !ifcOn)
                 pdfOn = true;
 
-            var selected = CollectCandidates(doc, kind, viewSetName, explicitIds, includeLinks);
-            selected.Sort((a, b) => NaturalCompare(
-                a.Sheet?.SheetNumber ?? a.View.Name ?? string.Empty,
-                b.Sheet?.SheetNumber ?? b.View.Name ?? string.Empty));
-
-            if (!dryRun)
-                Directory.CreateDirectory(outDir);
+            var selected = FileNaming.SortDeterministic(
+                CollectCandidates(doc, kind, viewSetName, explicitIds, includeLinks),
+                c => c.Sheet?.SheetNumber ?? c.View.Name ?? string.Empty,
+                c => c.LinkName ?? string.Empty,
+                c => c.View.Id.Value);
 
             var plannedFiles = new List<object>();
             var exportedFiles = new List<object>();
             var missingTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var reserver = new PathReserver();
 
-            // 1. PDF export
+            var pdfJobs = new List<(CandidateItem Item, string Dest, string FinalStem)>();
+            var pdfCombineJobs = new List<(Document SourceDoc, List<ElementId> Ids, bool IsSheet, string Dest, string FinalStem)>();
+            var dwgJobs = new List<(CandidateItem Item, string Dest)>();
+            var imgJobs = new List<(CandidateItem Item, string Dest, string Ext)>();
+            (bool Enabled, string Dest, string FinalStem) ifcJob = (false, null, null);
+
+            // Phase 1: Plan & reserve every destination path across all formats so dry_run matches
+            // the real run identically and DWG xrefs cannot collide with any planned output file.
+
+            // 1. Plan PDF export
             if (pdfOn && selected.Count > 0)
             {
                 bool combine = JsonCodec.GetBool(pdfCfg, "combine", false);
@@ -403,7 +499,11 @@ namespace Bimplot.RevitBridge
                         if (item.View is ViewSchedule) continue;
                         string sub = ExpandFolder(item, folderBy, "PDF", now, missingTokens, translit, sanitize);
                         string stem = ExpandTemplate(item, namingTpl, "PDF", now, missingTokens, translit, sanitize);
-                        string dest = Path.Combine(string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub), stem + ".pdf");
+                        string dir = string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub);
+                        string dest = reserver.ReserveUnique(dir, stem, ".pdf", out bool renamed);
+                        if (renamed)
+                            AddWarn(warnings, "renamed", $"Renamed '{item.View.Name}' to '{Path.GetFileName(dest)}' to avoid a file name collision.");
+
                         plannedFiles.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                         {
                             ["format"] = "pdf",
@@ -411,25 +511,13 @@ namespace Bimplot.RevitBridge
                             ["view_id"] = item.View.Id.Value,
                             ["paper"] = item.PaperLabel
                         });
-
-                        if (!dryRun)
-                        {
-                            try
-                            {
-                                var opts = BuildPdfOptions(pdfCfg, item.Sheet != null, false, stem);
-                                ExportCombinedPdf(item.SourceDoc, new List<ElementId> { item.View.Id }, opts, dest);
-                                exportedFiles.Add(MakeEntry("pdf", dest, item));
-                            }
-                            catch (Exception ex)
-                            {
-                                AddWarn(warnings, "pdf_export", $"PDF failed for '{item.View.Name}': {ex.Message}");
-                            }
-                        }
+                        pdfJobs.Add((item, dest, Path.GetFileNameWithoutExtension(dest)));
                     }
                 }
 
                 if (combine || combineOnly || !string.IsNullOrWhiteSpace(combineBy))
                 {
+                    var groupOrder = new List<string>();
                     var groups = new Dictionary<string, List<CandidateItem>>(StringComparer.OrdinalIgnoreCase);
                     foreach (var item in selected)
                     {
@@ -438,137 +526,191 @@ namespace Bimplot.RevitBridge
                             ? "__ALL__"
                             : (ResolveTokenValue(item, combineBy, "PDF", now, out _) ?? "Other");
                         if (string.IsNullOrWhiteSpace(gk)) gk = "Other";
-                        if (!groups.ContainsKey(gk)) groups[gk] = new List<CandidateItem>();
+                        if (!groups.ContainsKey(gk))
+                        {
+                            groups[gk] = new List<CandidateItem>();
+                            groupOrder.Add(gk);
+                        }
                         groups[gk].Add(item);
                     }
 
-                    foreach (var kv in groups)
+                    foreach (var gk in groupOrder)
                     {
-                        var byDoc = kv.Value.GroupBy(c => c.SourceDoc).First();
+                        var byDoc = groups[gk].GroupBy(c => c.SourceDoc).First();
                         var ids = byDoc.Select(c => c.View.Id).ToList();
                         string sub = ExpandGlobalFolder(folderBy, doc, "PDF", now, translit, sanitize);
-                        string stem = SanitizeFileName(
-                            ExpandGlobalTokens(combineNameTpl, doc, now) + (kv.Key == "__ALL__" ? string.Empty : "_" + kv.Key),
+                        string stem = FileNaming.SanitizeFileName(
+                            ExpandGlobalTokens(combineNameTpl, doc, now) + (gk == "__ALL__" ? string.Empty : "_" + gk),
                             translit, sanitize);
-                        string dest = Path.Combine(string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub), stem + ".pdf");
+                        string dir = string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub);
+                        string dest = reserver.ReserveUnique(dir, stem, ".pdf", out bool renamed);
+                        if (renamed)
+                        {
+                            string groupLabel = gk == "__ALL__" ? (doc.Title ?? stem) : gk;
+                            AddWarn(warnings, "renamed", $"Renamed combined PDF '{groupLabel}' to '{Path.GetFileName(dest)}' to avoid a file name collision.");
+                        }
+
                         plannedFiles.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                         {
                             ["format"] = "pdf_combined",
                             ["path"] = dest,
                             ["pages"] = ids.Count
                         });
-
-                        if (!dryRun)
-                        {
-                            try
-                            {
-                                var opts = BuildPdfOptions(pdfCfg, byDoc.First().Sheet != null, true, stem);
-                                ExportCombinedPdf(byDoc.Key, ids, opts, dest);
-                                exportedFiles.Add(MakeModelEntry("pdf_combined", dest, stem));
-                            }
-                            catch (Exception ex)
-                            {
-                                AddWarn(warnings, "pdf_combine", $"Combined PDF failed: {ex.Message}");
-                            }
-                        }
+                        pdfCombineJobs.Add((byDoc.Key, ids, byDoc.First().Sheet != null, dest, Path.GetFileNameWithoutExtension(dest)));
                     }
                 }
             }
 
-            // 2. DWG export
+            // 2. Plan DWG export
             if (dwgOn && selected.Count > 0)
             {
-                string setupName = JsonCodec.GetString(dwgCfg, "setup", string.Empty);
-                bool mergedViews = JsonCodec.GetBool(dwgCfg, "merged_views", true);
-                bool sharedCoords = JsonCodec.GetBool(dwgCfg, "shared_coords", true);
-                string acadVer = JsonCodec.GetString(dwgCfg, "version", "ACAD2018");
-                bool cleanupPcp = JsonCodec.GetBool(dwgCfg, "cleanup_pcp", true);
-
                 foreach (var item in selected)
                 {
                     if (item.View is ViewSchedule) continue;
                     string sub = ExpandFolder(item, folderBy, "DWG", now, missingTokens, translit, sanitize);
                     string stem = ExpandTemplate(item, namingTpl, "DWG", now, missingTokens, translit, sanitize);
-                    string dest = Path.Combine(string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub), stem + ".dwg");
+                    string dir = string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub);
+                    string dest = reserver.ReserveUnique(dir, stem, ".dwg", out bool renamed);
+                    if (renamed)
+                        AddWarn(warnings, "renamed", $"Renamed '{item.View.Name}' to '{Path.GetFileName(dest)}' to avoid a file name collision.");
+
                     plannedFiles.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["format"] = "dwg",
                         ["path"] = dest,
                         ["view_id"] = item.View.Id.Value
                     });
-
-                    if (!dryRun)
-                    {
-                        try
-                        {
-                            var opts = BuildDwgOptions(item.SourceDoc, setupName, mergedViews, sharedCoords, acadVer);
-                            ExportSingleDwg(item.SourceDoc, item.View.Id, opts, dest, cleanupPcp);
-                            exportedFiles.Add(MakeEntry("dwg", dest, item));
-                        }
-                        catch (Exception ex)
-                        {
-                            AddWarn(warnings, "dwg_export", $"DWG failed for '{item.View.Name}': {ex.Message}");
-                        }
-                    }
+                    dwgJobs.Add((item, dest));
                 }
             }
 
-            // 3. Images (PNG/JPG/TIFF)
+            // 3. Plan Images (PNG/JPG/TIFF)
+            string imgFmt = imgOn ? (JsonCodec.GetString(imgCfg, "format", "png") ?? "png").Trim().ToLowerInvariant() : "png";
+            int imgWidthPx = imgOn ? JsonCodec.GetInt(imgCfg, "width_px", 3840) : 3840;
+            int imgDpi = imgOn ? JsonCodec.GetInt(imgCfg, "dpi", 300) : 300;
             if (imgOn && selected.Count > 0)
             {
-                string imgFmt = (JsonCodec.GetString(imgCfg, "format", "png") ?? "png").Trim().ToLowerInvariant();
-                int widthPx = JsonCodec.GetInt(imgCfg, "width_px", 3840);
-                int dpi = JsonCodec.GetInt(imgCfg, "dpi", 300);
                 string ext = imgFmt == "jpeg" ? "jpg" : (imgFmt == "tiff" ? "tif" : imgFmt);
-
                 foreach (var item in selected)
                 {
                     if (item.View is ViewSchedule) continue;
                     string sub = ExpandFolder(item, folderBy, ext.ToUpperInvariant(), now, missingTokens, translit, sanitize);
                     string stem = ExpandTemplate(item, namingTpl, ext.ToUpperInvariant(), now, missingTokens, translit, sanitize);
-                    string dest = Path.Combine(string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub), stem + "." + ext);
+                    string dir = string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub);
+                    string dest = reserver.ReserveUnique(dir, stem, "." + ext, out bool renamed);
+                    if (renamed)
+                        AddWarn(warnings, "renamed", $"Renamed '{item.View.Name}' to '{Path.GetFileName(dest)}' to avoid a file name collision.");
+
                     plannedFiles.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         ["format"] = ext,
                         ["path"] = dest,
                         ["view_id"] = item.View.Id.Value
                     });
-
-                    if (!dryRun)
-                    {
-                        try
-                        {
-                            ExportSingleImage(item.SourceDoc, item.View.Id, imgFmt, widthPx, dpi, dest);
-                            exportedFiles.Add(MakeEntry(ext, dest, item));
-                        }
-                        catch (Exception ex)
-                        {
-                            AddWarn(warnings, "image_export", $"Image failed for '{item.View.Name}': {ex.Message}");
-                        }
-                    }
+                    imgJobs.Add((item, dest, ext));
                 }
             }
 
-            // 4. Model-level IFC export (Full Moscow AGR & Revit IFC Exporter options!)
+            // 4. Plan Model-level IFC export
             if (ifcOn)
             {
+                if (JsonCodec.GetBool(ifcCfg, "store_ifc_guid", false))
+                {
+                    AddWarn(warnings, "ifc_option",
+                        "The 'store_ifc_guid' option is no longer supported because bimplot never changes the model; StoreIFCGUID was forced to false.");
+                }
+
                 string fileStem = JsonCodec.GetString(ifcCfg, "file_name", "{Document}_{YYYY-MM-DD}");
                 string sub = ExpandGlobalFolder(folderBy, doc, "IFC", now, translit, sanitize);
-                string stem = SanitizeFileName(ExpandGlobalTokens(fileStem, doc, now), translit, sanitize);
-                string dest = Path.Combine(string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub), stem + ".ifc");
+                string stem = FileNaming.SanitizeFileName(ExpandGlobalTokens(fileStem, doc, now), translit, sanitize);
+                string dir = string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub);
+                string dest = reserver.ReserveUnique(dir, stem, ".ifc", out bool renamed);
+                if (renamed)
+                    AddWarn(warnings, "renamed", $"Renamed IFC model '{doc.Title ?? stem}' to '{Path.GetFileName(dest)}' to avoid a file name collision.");
 
                 plannedFiles.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["format"] = "ifc",
                     ["path"] = dest
                 });
+                ifcJob = (true, dest, Path.GetFileNameWithoutExtension(dest));
+            }
 
-                if (!dryRun)
+            // Phase 2: Execute exports
+            if (!dryRun)
+            {
+                Directory.CreateDirectory(outDir);
+
+                foreach (var job in pdfJobs)
                 {
                     try
                     {
-                        ExportIfc(doc, ifcCfg, dest);
-                        exportedFiles.Add(MakeModelEntry("ifc", dest, stem));
+                        var opts = BuildPdfOptions(pdfCfg, job.Item.Sheet != null, false, job.FinalStem);
+                        ExportCombinedPdf(job.Item.SourceDoc, new List<ElementId> { job.Item.View.Id }, opts, job.Dest);
+                        exportedFiles.Add(MakeEntry("pdf", job.Dest, job.Item));
+                    }
+                    catch (Exception ex)
+                    {
+                        AddWarn(warnings, "pdf_export", $"PDF failed for '{job.Item.View.Name}': {ex.Message}");
+                    }
+                }
+
+                foreach (var job in pdfCombineJobs)
+                {
+                    try
+                    {
+                        var opts = BuildPdfOptions(pdfCfg, job.IsSheet, true, job.FinalStem);
+                        ExportCombinedPdf(job.SourceDoc, job.Ids, opts, job.Dest);
+                        exportedFiles.Add(MakeModelEntry("pdf_combined", job.Dest, job.FinalStem));
+                    }
+                    catch (Exception ex)
+                    {
+                        AddWarn(warnings, "pdf_combine", $"Combined PDF failed: {ex.Message}");
+                    }
+                }
+
+                if (dwgJobs.Count > 0)
+                {
+                    string setupName = JsonCodec.GetString(dwgCfg, "setup", string.Empty);
+                    bool mergedViews = JsonCodec.GetBool(dwgCfg, "merged_views", true);
+                    bool sharedCoords = JsonCodec.GetBool(dwgCfg, "shared_coords", true);
+                    string acadVer = JsonCodec.GetString(dwgCfg, "version", "ACAD2018");
+                    bool cleanupPcp = JsonCodec.GetBool(dwgCfg, "cleanup_pcp", true);
+
+                    foreach (var job in dwgJobs)
+                    {
+                        try
+                        {
+                            var opts = BuildDwgOptions(job.Item.SourceDoc, setupName, mergedViews, sharedCoords, acadVer);
+                            ExportSingleDwg(job.Item.SourceDoc, job.Item.View.Id, opts, job.Dest, cleanupPcp, reserver, warnings, job.Item.View.Name);
+                            exportedFiles.Add(MakeEntry("dwg", job.Dest, job.Item));
+                        }
+                        catch (Exception ex)
+                        {
+                            AddWarn(warnings, "dwg_export", $"DWG failed for '{job.Item.View.Name}': {ex.Message}");
+                        }
+                    }
+                }
+
+                foreach (var job in imgJobs)
+                {
+                    try
+                    {
+                        ExportSingleImage(job.Item.SourceDoc, job.Item.View.Id, imgFmt, imgWidthPx, imgDpi, job.Dest);
+                        exportedFiles.Add(MakeEntry(job.Ext, job.Dest, job.Item));
+                    }
+                    catch (Exception ex)
+                    {
+                        AddWarn(warnings, "image_export", $"Image failed for '{job.Item.View.Name}': {ex.Message}");
+                    }
+                }
+
+                if (ifcJob.Enabled)
+                {
+                    try
+                    {
+                        ExportIfc(doc, ifcCfg, ifcJob.Dest);
+                        exportedFiles.Add(MakeModelEntry("ifc", ifcJob.Dest, ifcJob.FinalStem));
                     }
                     catch (Exception ex)
                     {
@@ -577,13 +719,22 @@ namespace Bimplot.RevitBridge
                 }
             }
 
-            // 5. Post-processing (optional ZIP)
+            // 5. Post-processing (optional ZIP) — never discard finished export results on ZIP failure
             string zipPath = null;
             if (!dryRun && JsonCodec.GetBool(postObj, "zip", false))
             {
-                zipPath = outDir.TrimEnd('\\', '/') + ".zip";
-                if (File.Exists(zipPath)) File.Delete(zipPath);
-                ZipFile.CreateFromDirectory(outDir, zipPath, CompressionLevel.Optimal, includeBaseDirectory: false);
+                string candidateZip = outDir.TrimEnd('\\', '/') + ".zip";
+                try
+                {
+                    if (File.Exists(candidateZip)) File.Delete(candidateZip);
+                    ZipFile.CreateFromDirectory(outDir, candidateZip, CompressionLevel.Optimal, includeBaseDirectory: false);
+                    zipPath = candidateZip;
+                }
+                catch (Exception ex)
+                {
+                    zipPath = null;
+                    AddWarn(warnings, "zip_export", $"ZIP creation failed for '{candidateZip}': {ex.Message}");
+                }
             }
 
             return new Dictionary<string, object>(StringComparer.Ordinal)
@@ -737,8 +888,7 @@ namespace Bimplot.RevitBridge
                 opts.AddOption("ExportMaterialPsets", JsonCodec.GetBool(cfg, "material_psets", false) ? "true" : "false");
                 opts.AddOption("IncludeSiteElevation", JsonCodec.GetBool(cfg, "include_site_elevation", true) ? "true" : "false");
 
-                bool storeGuid = JsonCodec.GetBool(cfg, "store_ifc_guid", false) && !doc.IsReadOnly;
-                opts.AddOption("StoreIFCGUID", storeGuid ? "true" : "false");
+                opts.AddOption("StoreIFCGUID", "false");
 
                 string userPsets = JsonCodec.GetString(cfg, "user_psets_file", string.Empty);
                 if (!string.IsNullOrWhiteSpace(userPsets) && File.Exists(userPsets))
@@ -759,9 +909,15 @@ namespace Bimplot.RevitBridge
                 using (var tx = new Transaction(doc, "bimplot: export IFC"))
                 {
                     tx.Start();
-                    doc.Export(tempDir, ifcFileName, opts);
-                    if (storeGuid) tx.Commit();
-                    else tx.RollBack();
+                    try
+                    {
+                        doc.Export(tempDir, ifcFileName, opts);
+                    }
+                    finally
+                    {
+                        if (tx.HasStarted())
+                            tx.RollBack();
+                    }
                 }
 
                 string produced = Path.Combine(tempDir, ifcFileName);
@@ -814,7 +970,15 @@ namespace Bimplot.RevitBridge
             return opts;
         }
 
-        private static void ExportSingleDwg(Document doc, ElementId viewId, DWGExportOptions opts, string destPath, bool cleanupPcp)
+        private static void ExportSingleDwg(
+            Document doc,
+            ElementId viewId,
+            DWGExportOptions opts,
+            string destPath,
+            bool cleanupPcp,
+            PathReserver reserver,
+            List<Dictionary<string, object>> warnings,
+            string viewName)
         {
             string tempDir = CreateTempDir("dwg");
             try
@@ -831,7 +995,17 @@ namespace Bimplot.RevitBridge
                 {
                     var destDir = Path.GetDirectoryName(destPath);
                     foreach (var xref in dwgs.Skip(1))
-                        File.Copy(xref, Path.Combine(destDir, Path.GetFileName(xref)), overwrite: true);
+                    {
+                        string xrefName = Path.GetFileName(xref);
+                        string xrefDest = Path.Combine(destDir, xrefName);
+                        if (!reserver.TryReserveExact(xrefDest))
+                        {
+                            AddWarn(warnings, "dwg_export",
+                                $"Skipped DWG xref '{xrefName}' for '{viewName}' because '{xrefName}' is already reserved by another file in this export.");
+                            continue;
+                        }
+                        CopyToDest(xref, xrefDest);
+                    }
                 }
                 if (!cleanupPcp)
                 {
@@ -1018,22 +1192,16 @@ namespace Bimplot.RevitBridge
             return $"{Math.Round(wMm)}x{Math.Round(hMm)}mm";
         }
 
-        private static string ExpandTemplate(CandidateItem item, string tpl, string fmt, DateTime now, HashSet<string> missing, bool translit, bool sanitizeStr) =>
-            ExpandTemplateRaw(item, tpl, fmt, now, missing, translit, sanitizeStr ? "_" : "");
-
-        private static string ExpandTemplate(CandidateItem item, string tpl, string fmt, DateTime now, HashSet<string> missing, bool translit, string sanitize) =>
-            ExpandTemplateRaw(item, tpl, fmt, now, missing, translit, sanitize);
-
-        private static string ExpandTemplateRaw(CandidateItem item, string tpl, string fmt, DateTime now, HashSet<string> missing, bool translit, string sanitize)
+        private static string ExpandTemplate(CandidateItem item, string tpl, string fmt, DateTime now, HashSet<string> missing, bool translit, string sanitize)
         {
-            string expanded = TokenRx.Replace(tpl ?? "{Number}_{Name}", m =>
+            string expanded = FileNaming.TokenRx.Replace(tpl ?? "{Number}_{Name}", m =>
             {
                 string key = m.Groups[1].Value.Trim();
                 string val = ResolveTokenValue(item, key, fmt, now, out bool found);
                 if (!found) missing.Add(key);
                 return val ?? string.Empty;
             });
-            return SanitizeFileName(expanded, translit, sanitize);
+            return FileNaming.SanitizeFileName(expanded, translit, sanitize);
         }
 
         private static string ExpandFolder(CandidateItem item, string folderBy, string fmt, DateTime now, HashSet<string> missing, bool translit, string sanitize)
@@ -1043,7 +1211,7 @@ namespace Bimplot.RevitBridge
             var clean = new List<string>();
             foreach (var p in parts)
             {
-                string v = ExpandTemplateRaw(item, p, fmt, now, missing, translit, sanitize);
+                string v = ExpandTemplate(item, p, fmt, now, missing, translit, sanitize);
                 if (!string.IsNullOrWhiteSpace(v)) clean.Add(v);
             }
             return clean.Count > 0 ? Path.Combine(clean.ToArray()) : string.Empty;
@@ -1051,7 +1219,7 @@ namespace Bimplot.RevitBridge
 
         private static string ExpandGlobalTokens(string tpl, Document doc, DateTime now)
         {
-            return TokenRx.Replace(tpl ?? string.Empty, m =>
+            return FileNaming.TokenRx.Replace(tpl ?? string.Empty, m =>
             {
                 string key = m.Groups[1].Value.Trim();
                 if (TryResolveGlobal(doc, key, string.Empty, now, out string v)) return v;
@@ -1067,12 +1235,12 @@ namespace Bimplot.RevitBridge
             var clean = new List<string>();
             foreach (var p in parts)
             {
-                string v = TokenRx.Replace(p, m =>
+                string v = FileNaming.TokenRx.Replace(p, m =>
                 {
                     string k = m.Groups[1].Value.Trim();
                     return TryResolveGlobal(doc, k, fmt, now, out string gv) ? gv : string.Empty;
                 });
-                v = SanitizeFileName(v, translit, sanitize);
+                v = FileNaming.SanitizeFileName(v, translit, sanitize);
                 if (!string.IsNullOrWhiteSpace(v)) clean.Add(v);
             }
             return clean.Count > 0 ? Path.Combine(clean.ToArray()) : string.Empty;
@@ -1128,45 +1296,6 @@ namespace Bimplot.RevitBridge
             if (p.StorageType == StorageType.String) val = p.AsString() ?? string.Empty;
             else val = p.AsValueString() ?? string.Empty;
             return true;
-        }
-
-        private static string SanitizeFileName(string raw, bool translit, string repl)
-        {
-            string s = (raw ?? string.Empty).Trim();
-            if (translit)
-            {
-                var sb = new StringBuilder(s.Length);
-                foreach (char c in s) sb.Append(TranslitMap.TryGetValue(c, out string r) ? r : c.ToString());
-                s = sb.ToString();
-            }
-            foreach (char inv in Path.GetInvalidFileNameChars())
-                s = s.Replace(inv.ToString(), repl);
-            s = Regex.Replace(s, @"\s+", "_");
-            s = Regex.Replace(s, @"_{2,}", "_").Trim('_', '.', ' ');
-            return string.IsNullOrEmpty(s) ? "export" : s;
-        }
-
-        private static int NaturalCompare(string a, string b)
-        {
-            var ca = NatChunkRx.Matches(a ?? string.Empty);
-            var cb = NatChunkRx.Matches(b ?? string.Empty);
-            int len = Math.Min(ca.Count, cb.Count);
-            for (int i = 0; i < len; i++)
-            {
-                string sa = ca[i].Value;
-                string sb = cb[i].Value;
-                if (long.TryParse(sa, out long na) && long.TryParse(sb, out long nb))
-                {
-                    int c = na.CompareTo(nb);
-                    if (c != 0) return c;
-                }
-                else
-                {
-                    int c = StringComparer.OrdinalIgnoreCase.Compare(sa, sb);
-                    if (c != 0) return c;
-                }
-            }
-            return ca.Count.CompareTo(cb.Count);
         }
 
         private static Dictionary<string, object> MakeEntry(string fmt, string path, CandidateItem item) =>

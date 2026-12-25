@@ -106,33 +106,36 @@ namespace Bimplot.RevitBridge
                     case "export_catalog":
                     {
                         int timeoutMs = JsonCodec.GetInt(p, "timeout_ms", 45000);
+                        if (timeoutMs <= 0) timeoutMs = 45000;
                         var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
                         {
                             var doc = uiapp.ActiveUIDocument?.Document;
                             return PlotExporter.BuildCatalog(doc, p);
-                        }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
+                        }, startTimeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
                         return outcome.Ok ? Ok(reqId, outcome.Result, outcome.Warnings, sw) : Err(reqId, outcome, sw);
                     }
 
                     case "batch_export":
                     {
-                        int timeoutMs = JsonCodec.GetInt(p, "timeout_ms", 600000);
+                        int startTimeoutMs = JsonCodec.GetInt(p, "start_timeout_ms", 60000);
+                        if (startTimeoutMs <= 0) startTimeoutMs = 60000;
                         var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
                         {
                             var doc = uiapp.ActiveUIDocument?.Document;
                             return PlotExporter.Execute(doc, p, warnings);
-                        }, timeoutMs: timeoutMs, suppressDialogs: true).ConfigureAwait(false);
+                        }, startTimeoutMs: startTimeoutMs, suppressDialogs: true).ConfigureAwait(false);
                         return outcome.Ok ? Ok(reqId, outcome.Result, outcome.Warnings, sw) : Err(reqId, outcome, sw);
                     }
 
                     case "export_schedules_data":
                     {
-                        int timeoutMs = JsonCodec.GetInt(p, "timeout_ms", 60000);
+                        int startTimeoutMs = JsonCodec.GetInt(p, "start_timeout_ms", 60000);
+                        if (startTimeoutMs <= 0) startTimeoutMs = 60000;
                         var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
                         {
                             var doc = uiapp.ActiveUIDocument?.Document;
                             return PlotExporter.ExtractSchedulesData(doc, p);
-                        }, timeoutMs: timeoutMs, suppressDialogs: false).ConfigureAwait(false);
+                        }, startTimeoutMs: startTimeoutMs, suppressDialogs: false).ConfigureAwait(false);
                         return outcome.Ok ? Ok(reqId, outcome.Result, outcome.Warnings, sw) : Err(reqId, outcome, sw);
                     }
 

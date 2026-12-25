@@ -1,0 +1,8 @@
+[
+  {"name":"views with the same name","template":"{Number}_{Name}","transliterate":false,"items":[{"id":20,"kind":"view","name":"Level 1"},{"id":10,"kind":"view","name":"Level 1"}],"expected":["Level_1_Level_1_2","Level_1_Level_1"]},
+  {"name":"empty tokens disappear","template":"{Section}_{Number}_{Rev}","transliterate":false,"items":[{"id":1,"kind":"sheet","number":"A-101","name":"Plan","section":"","rev":""}],"expected":["A-101"]},
+  {"name":"case-insensitive, natural order","template":"{Name}","transliterate":false,"items":[{"id":1,"kind":"sheet","number":"10","name":"PLAN"},{"id":2,"kind":"sheet","number":"2","name":"Plan"}],"expected":["PLAN_2","Plan"]},
+  {"name":"suffix is itself taken","template":"{Name}","transliterate":false,"items":[{"id":1,"kind":"sheet","number":"1","name":"A"},{"id":2,"kind":"sheet","number":"2","name":"A"},{"id":3,"kind":"sheet","number":"3","name":"A_2"}],"expected":["A","A_2","A_2_2"]},
+  {"name":"transliteration","template":"{Number}_{Name}","transliterate":true,"items":[{"id":1,"kind":"sheet","number":"АР-1","name":"Щит/Ёлка"}],"expected":["AR-1_Shchit_Yolka"]},
+  {"name":"nothing left","template":"{Rev}","transliterate":false,"items":[{"id":1,"kind":"sheet","number":"1","name":"A"},{"id":2,"kind":"sheet","number":"2","name":"B"}],"expected":["export","export_2"]}
+]

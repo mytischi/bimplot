@@ -5,6 +5,8 @@ src-tauri/target/
 src-tauri/gen/
 revit-bridge/bin/
 revit-bridge/obj/
+revit-bridge/tests/bin/
+revit-bridge/tests/obj/
 *.user
 .DS_Store
 Thumbs.db
