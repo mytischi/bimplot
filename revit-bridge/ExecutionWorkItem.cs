@@ -23,6 +23,15 @@ namespace Bimplot.RevitBridge
                 ErrorMessage = $"Revit is busy and did not start the operation within {startTimeoutMs} ms; nothing was exported.",
                 Retryable = true
             };
+
+        public static ExecutionOutcome Cancelled() =>
+            new ExecutionOutcome
+            {
+                Ok = false,
+                ErrorCode = "CANCELLED",
+                ErrorMessage = "Export was cancelled before it started.",
+                Retryable = false
+            };
     }
 
     internal sealed class BridgeErrorException : Exception
@@ -81,6 +90,16 @@ namespace Bimplot.RevitBridge
             return Interlocked.CompareExchange(ref _state, StateCancelled, StatePending) == StatePending;
         }
 
+        public bool TryCancel(TResult cancelledResult)
+        {
+            if (Interlocked.CompareExchange(ref _state, StateCancelled, StatePending) == StatePending)
+            {
+                _completion.TrySetResult(cancelledResult);
+                return true;
+            }
+            return false;
+        }
+
         public bool TryComplete(TResult result) => _completion.TrySetResult(result);
 
         public async Task<TResult> WaitAsync(int startTimeoutMs, Func<int, TResult> onStartTimeout)
@@ -102,7 +121,7 @@ namespace Bimplot.RevitBridge
                 if (TryCancel())
                     return onStartTimeout(waitMs);
 
-                // Worker transitioned Pending -> Started before our cancel; always wait for the real result.
+                // Either worker started or an external cancel already completed the gate; wait for that result.
                 return await _completion.Task.ConfigureAwait(false);
             }
         }

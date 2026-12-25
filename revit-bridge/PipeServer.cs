@@ -17,6 +17,7 @@ namespace Bimplot.RevitBridge
     {
         private readonly InstanceRegistry _registry;
         private readonly RevitExecutor _executor;
+        private readonly ExportCancellationRegistry _cancellations = new ExportCancellationRegistry();
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
         private Task _acceptTask;
 
@@ -115,32 +116,62 @@ namespace Bimplot.RevitBridge
                         return outcome.Ok ? Ok(reqId, outcome.Result, outcome.Warnings, sw) : Err(reqId, outcome, sw);
                     }
 
+                    case "cancel_export":
+                    {
+                        string exportId = (JsonCodec.GetString(p, "export_id", string.Empty) ?? string.Empty).Trim();
+                        bool cancelled = _cancellations.Cancel(exportId);
+                        return Ok(reqId, new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            ["cancelled"] = cancelled
+                        }, null, sw);
+                    }
+
                     case "batch_export":
                     {
                         int startTimeoutMs = JsonCodec.GetInt(p, "start_timeout_ms", 60000);
                         if (startTimeoutMs <= 0) startTimeoutMs = 60000;
-                        var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+                        string exportId = (JsonCodec.GetString(p, "export_id", string.Empty) ?? string.Empty).Trim();
+                        if (!_cancellations.TryRegister(exportId, out var cancelHandle))
                         {
-                            var doc = uiapp.ActiveUIDocument?.Document;
-                            return PlotExporter.Execute(doc, p, warnings);
-                        }, startTimeoutMs: startTimeoutMs, suppressDialogs: true).ConfigureAwait(false);
-                        return outcome.Ok ? Ok(reqId, outcome.Result, outcome.Warnings, sw) : Err(reqId, outcome, sw);
+                            return Err(reqId, "DUPLICATE_EXPORT_ID",
+                                $"An export with export_id '{exportId}' is already queued or running.",
+                                null, sw, retryable: false);
+                        }
+                        using (cancelHandle)
+                        {
+                            var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+                            {
+                                var doc = uiapp.ActiveUIDocument?.Document;
+                                return PlotExporter.Execute(doc, p, warnings, () => cancelHandle.IsCancelled);
+                            }, startTimeoutMs: startTimeoutMs, suppressDialogs: true, cancellation: cancelHandle).ConfigureAwait(false);
+                            return outcome.Ok ? Ok(reqId, outcome.Result, outcome.Warnings, sw) : Err(reqId, outcome, sw);
+                        }
                     }
 
                     case "export_schedules_data":
                     {
                         int startTimeoutMs = JsonCodec.GetInt(p, "start_timeout_ms", 60000);
                         if (startTimeoutMs <= 0) startTimeoutMs = 60000;
-                        var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+                        string exportId = (JsonCodec.GetString(p, "export_id", string.Empty) ?? string.Empty).Trim();
+                        if (!_cancellations.TryRegister(exportId, out var cancelHandle))
                         {
-                            var doc = uiapp.ActiveUIDocument?.Document;
-                            return PlotExporter.ExtractSchedulesData(doc, p);
-                        }, startTimeoutMs: startTimeoutMs, suppressDialogs: false).ConfigureAwait(false);
-                        return outcome.Ok ? Ok(reqId, outcome.Result, outcome.Warnings, sw) : Err(reqId, outcome, sw);
+                            return Err(reqId, "DUPLICATE_EXPORT_ID",
+                                $"An export with export_id '{exportId}' is already queued or running.",
+                                null, sw, retryable: false);
+                        }
+                        using (cancelHandle)
+                        {
+                            var outcome = await _executor.ExecuteAsync((uiapp, warnings) =>
+                            {
+                                var doc = uiapp.ActiveUIDocument?.Document;
+                                return PlotExporter.ExtractSchedulesData(doc, p, () => cancelHandle.IsCancelled);
+                            }, startTimeoutMs: startTimeoutMs, suppressDialogs: false, cancellation: cancelHandle).ConfigureAwait(false);
+                            return outcome.Ok ? Ok(reqId, outcome.Result, outcome.Warnings, sw) : Err(reqId, outcome, sw);
+                        }
                     }
 
                     default:
-                        return Err(reqId, "METHOD_NOT_FOUND", $"Unknown method '{method}'. Supported: ping, export_catalog, batch_export, export_schedules_data.", null, sw);
+                        return Err(reqId, "METHOD_NOT_FOUND", $"Unknown method '{method}'. Supported: ping, export_catalog, batch_export, export_schedules_data, cancel_export.", null, sw);
                 }
             }
             catch (Exception ex)

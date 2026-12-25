@@ -218,7 +218,10 @@ namespace Bimplot.RevitBridge
             return string.Empty;
         }
 
-        public static Dictionary<string, object> ExtractSchedulesData(Document doc, Dictionary<string, object> paramObj)
+        public static Dictionary<string, object> ExtractSchedulesData(
+            Document doc,
+            Dictionary<string, object> paramObj,
+            Func<bool> isCancelled = null)
         {
             var expectedDocObj = JsonCodec.GetObject(paramObj, "expected_document");
             if (expectedDocObj != null)
@@ -238,6 +241,7 @@ namespace Bimplot.RevitBridge
                 foreach (var obj in idList)
                     try { explicitIds.Add(Convert.ToInt64(obj)); } catch { }
 
+            bool cancelled = false;
             var outSchedules = new List<object>();
             foreach (ViewSchedule vs in new FilteredElementCollector(doc).OfClass(typeof(ViewSchedule)).Cast<ViewSchedule>())
             {
@@ -245,6 +249,11 @@ namespace Bimplot.RevitBridge
                     continue;
                 if (explicitIds.Count > 0 && !explicitIds.Contains(vs.Id.Value))
                     continue;
+                if (IsCancelled(isCancelled))
+                {
+                    cancelled = true;
+                    break;
+                }
 
                 var table = vs.GetTableData();
                 string title = vs.Name ?? string.Empty;
@@ -337,9 +346,13 @@ namespace Bimplot.RevitBridge
                 outSchedules.Add(schedEntry);
             }
 
+            if (!cancelled && IsCancelled(isCancelled))
+                cancelled = true;
+
             return new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["document"] = doc.Title ?? string.Empty,
+                ["cancelled"] = cancelled,
                 ["schedules"] = outSchedules
             };
         }
@@ -415,7 +428,8 @@ namespace Bimplot.RevitBridge
         public static Dictionary<string, object> Execute(
             Document doc,
             Dictionary<string, object> paramObj,
-            List<Dictionary<string, object>> warnings)
+            List<Dictionary<string, object>> warnings,
+            Func<bool> isCancelled = null)
         {
             var expectedDocObj = JsonCodec.GetObject(paramObj, "expected_document");
             if (expectedDocObj != null)
@@ -425,6 +439,9 @@ namespace Bimplot.RevitBridge
                 throw new InvalidOperationException("No active Revit document is open.");
 
             bool dryRun = JsonCodec.GetBool(paramObj, "dry_run", false);
+            string onConflict = (JsonCodec.GetString(paramObj, "on_conflict", "replace") ?? "replace").Trim().ToLowerInvariant();
+            bool renameOnConflict = string.Equals(onConflict, "rename", StringComparison.Ordinal);
+
             string rawOutDir = JsonCodec.GetString(paramObj, "out_dir", string.Empty);
             if (string.IsNullOrWhiteSpace(rawOutDir))
                 throw new InvalidOperationException("'out_dir' is required for batch_export.");
@@ -473,13 +490,15 @@ namespace Bimplot.RevitBridge
             var plannedFiles = new List<object>();
             var exportedFiles = new List<object>();
             var missingTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var reserver = new PathReserver();
+            var reserver = renameOnConflict ? new PathReserver(File.Exists) : new PathReserver();
+            int plannedExistingConflictRenames = 0;
+            int existingConflictRenames = 0;
 
-            var pdfJobs = new List<(CandidateItem Item, string Dest, string FinalStem)>();
-            var pdfCombineJobs = new List<(Document SourceDoc, List<ElementId> Ids, bool IsSheet, string Dest, string FinalStem)>();
-            var dwgJobs = new List<(CandidateItem Item, string Dest)>();
-            var imgJobs = new List<(CandidateItem Item, string Dest, string Ext)>();
-            (bool Enabled, string Dest, string FinalStem) ifcJob = (false, null, null);
+            var pdfJobs = new List<(CandidateItem Item, string Dest, string FinalStem, bool RenamedForExisting)>();
+            var pdfCombineJobs = new List<(Document SourceDoc, List<ElementId> Ids, bool IsSheet, string Dest, string FinalStem, bool RenamedForExisting)>();
+            var dwgJobs = new List<(CandidateItem Item, string Dest, bool RenamedForExisting)>();
+            var imgJobs = new List<(CandidateItem Item, string Dest, string Ext, bool RenamedForExisting)>();
+            (bool Enabled, string Dest, string FinalStem, bool RenamedForExisting) ifcJob = (false, null, null, false);
 
             // Phase 1: Plan & reserve every destination path across all formats so dry_run matches
             // the real run identically and DWG xrefs cannot collide with any planned output file.
@@ -500,9 +519,11 @@ namespace Bimplot.RevitBridge
                         string sub = ExpandFolder(item, folderBy, "PDF", now, missingTokens, translit, sanitize);
                         string stem = ExpandTemplate(item, namingTpl, "PDF", now, missingTokens, translit, sanitize);
                         string dir = string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub);
-                        string dest = reserver.ReserveUnique(dir, stem, ".pdf", out bool renamed);
-                        if (renamed)
+                        string dest = reserver.ReserveUniqueWithReason(dir, stem, ".pdf", out PathRenameReason renameReason);
+                        if (renameReason == PathRenameReason.InRunCollision)
                             AddWarn(warnings, "renamed", $"Renamed '{item.View.Name}' to '{Path.GetFileName(dest)}' to avoid a file name collision.");
+                        else if (renameReason == PathRenameReason.ExistingFile)
+                            plannedExistingConflictRenames++;
 
                         plannedFiles.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                         {
@@ -511,7 +532,7 @@ namespace Bimplot.RevitBridge
                             ["view_id"] = item.View.Id.Value,
                             ["paper"] = item.PaperLabel
                         });
-                        pdfJobs.Add((item, dest, Path.GetFileNameWithoutExtension(dest)));
+                        pdfJobs.Add((item, dest, Path.GetFileNameWithoutExtension(dest), renameReason == PathRenameReason.ExistingFile));
                     }
                 }
 
@@ -543,11 +564,15 @@ namespace Bimplot.RevitBridge
                             ExpandGlobalTokens(combineNameTpl, doc, now) + (gk == "__ALL__" ? string.Empty : "_" + gk),
                             translit, sanitize);
                         string dir = string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub);
-                        string dest = reserver.ReserveUnique(dir, stem, ".pdf", out bool renamed);
-                        if (renamed)
+                        string dest = reserver.ReserveUniqueWithReason(dir, stem, ".pdf", out PathRenameReason renameReason);
+                        if (renameReason == PathRenameReason.InRunCollision)
                         {
                             string groupLabel = gk == "__ALL__" ? (doc.Title ?? stem) : gk;
                             AddWarn(warnings, "renamed", $"Renamed combined PDF '{groupLabel}' to '{Path.GetFileName(dest)}' to avoid a file name collision.");
+                        }
+                        else if (renameReason == PathRenameReason.ExistingFile)
+                        {
+                            plannedExistingConflictRenames++;
                         }
 
                         plannedFiles.Add(new Dictionary<string, object>(StringComparer.Ordinal)
@@ -556,7 +581,7 @@ namespace Bimplot.RevitBridge
                             ["path"] = dest,
                             ["pages"] = ids.Count
                         });
-                        pdfCombineJobs.Add((byDoc.Key, ids, byDoc.First().Sheet != null, dest, Path.GetFileNameWithoutExtension(dest)));
+                        pdfCombineJobs.Add((byDoc.Key, ids, byDoc.First().Sheet != null, dest, Path.GetFileNameWithoutExtension(dest), renameReason == PathRenameReason.ExistingFile));
                     }
                 }
             }
@@ -570,9 +595,11 @@ namespace Bimplot.RevitBridge
                     string sub = ExpandFolder(item, folderBy, "DWG", now, missingTokens, translit, sanitize);
                     string stem = ExpandTemplate(item, namingTpl, "DWG", now, missingTokens, translit, sanitize);
                     string dir = string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub);
-                    string dest = reserver.ReserveUnique(dir, stem, ".dwg", out bool renamed);
-                    if (renamed)
+                    string dest = reserver.ReserveUniqueWithReason(dir, stem, ".dwg", out PathRenameReason renameReason);
+                    if (renameReason == PathRenameReason.InRunCollision)
                         AddWarn(warnings, "renamed", $"Renamed '{item.View.Name}' to '{Path.GetFileName(dest)}' to avoid a file name collision.");
+                    else if (renameReason == PathRenameReason.ExistingFile)
+                        plannedExistingConflictRenames++;
 
                     plannedFiles.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                     {
@@ -580,7 +607,7 @@ namespace Bimplot.RevitBridge
                         ["path"] = dest,
                         ["view_id"] = item.View.Id.Value
                     });
-                    dwgJobs.Add((item, dest));
+                    dwgJobs.Add((item, dest, renameReason == PathRenameReason.ExistingFile));
                 }
             }
 
@@ -597,9 +624,11 @@ namespace Bimplot.RevitBridge
                     string sub = ExpandFolder(item, folderBy, ext.ToUpperInvariant(), now, missingTokens, translit, sanitize);
                     string stem = ExpandTemplate(item, namingTpl, ext.ToUpperInvariant(), now, missingTokens, translit, sanitize);
                     string dir = string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub);
-                    string dest = reserver.ReserveUnique(dir, stem, "." + ext, out bool renamed);
-                    if (renamed)
+                    string dest = reserver.ReserveUniqueWithReason(dir, stem, "." + ext, out PathRenameReason renameReason);
+                    if (renameReason == PathRenameReason.InRunCollision)
                         AddWarn(warnings, "renamed", $"Renamed '{item.View.Name}' to '{Path.GetFileName(dest)}' to avoid a file name collision.");
+                    else if (renameReason == PathRenameReason.ExistingFile)
+                        plannedExistingConflictRenames++;
 
                     plannedFiles.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                     {
@@ -607,7 +636,7 @@ namespace Bimplot.RevitBridge
                         ["path"] = dest,
                         ["view_id"] = item.View.Id.Value
                     });
-                    imgJobs.Add((item, dest, ext));
+                    imgJobs.Add((item, dest, ext, renameReason == PathRenameReason.ExistingFile));
                 }
             }
 
@@ -624,30 +653,45 @@ namespace Bimplot.RevitBridge
                 string sub = ExpandGlobalFolder(folderBy, doc, "IFC", now, translit, sanitize);
                 string stem = FileNaming.SanitizeFileName(ExpandGlobalTokens(fileStem, doc, now), translit, sanitize);
                 string dir = string.IsNullOrEmpty(sub) ? outDir : Path.Combine(outDir, sub);
-                string dest = reserver.ReserveUnique(dir, stem, ".ifc", out bool renamed);
-                if (renamed)
+                string dest = reserver.ReserveUniqueWithReason(dir, stem, ".ifc", out PathRenameReason renameReason);
+                if (renameReason == PathRenameReason.InRunCollision)
                     AddWarn(warnings, "renamed", $"Renamed IFC model '{doc.Title ?? stem}' to '{Path.GetFileName(dest)}' to avoid a file name collision.");
+                else if (renameReason == PathRenameReason.ExistingFile)
+                    plannedExistingConflictRenames++;
 
                 plannedFiles.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["format"] = "ifc",
                     ["path"] = dest
                 });
-                ifcJob = (true, dest, Path.GetFileNameWithoutExtension(dest));
+                ifcJob = (true, dest, Path.GetFileNameWithoutExtension(dest), renameReason == PathRenameReason.ExistingFile);
             }
 
             // Phase 2: Execute exports
-            if (!dryRun)
+            bool cancelled = false;
+            if (dryRun)
+            {
+                existingConflictRenames = plannedExistingConflictRenames;
+                if (IsCancelled(isCancelled))
+                    cancelled = true;
+            }
+            else if (IsCancelled(isCancelled))
+            {
+                cancelled = true;
+            }
+            else
             {
                 Directory.CreateDirectory(outDir);
 
                 foreach (var job in pdfJobs)
                 {
+                    if (IsCancelled(isCancelled)) { cancelled = true; break; }
                     try
                     {
                         var opts = BuildPdfOptions(pdfCfg, job.Item.Sheet != null, false, job.FinalStem);
                         ExportCombinedPdf(job.Item.SourceDoc, new List<ElementId> { job.Item.View.Id }, opts, job.Dest);
                         exportedFiles.Add(MakeEntry("pdf", job.Dest, job.Item));
+                        if (job.RenamedForExisting) existingConflictRenames++;
                     }
                     catch (Exception ex)
                     {
@@ -655,21 +699,26 @@ namespace Bimplot.RevitBridge
                     }
                 }
 
-                foreach (var job in pdfCombineJobs)
+                if (!cancelled)
                 {
-                    try
+                    foreach (var job in pdfCombineJobs)
                     {
-                        var opts = BuildPdfOptions(pdfCfg, job.IsSheet, true, job.FinalStem);
-                        ExportCombinedPdf(job.SourceDoc, job.Ids, opts, job.Dest);
-                        exportedFiles.Add(MakeModelEntry("pdf_combined", job.Dest, job.FinalStem));
-                    }
-                    catch (Exception ex)
-                    {
-                        AddWarn(warnings, "pdf_combine", $"Combined PDF failed: {ex.Message}");
+                        if (IsCancelled(isCancelled)) { cancelled = true; break; }
+                        try
+                        {
+                            var opts = BuildPdfOptions(pdfCfg, job.IsSheet, true, job.FinalStem);
+                            ExportCombinedPdf(job.SourceDoc, job.Ids, opts, job.Dest);
+                            exportedFiles.Add(MakeModelEntry("pdf_combined", job.Dest, job.FinalStem));
+                            if (job.RenamedForExisting) existingConflictRenames++;
+                        }
+                        catch (Exception ex)
+                        {
+                            AddWarn(warnings, "pdf_combine", $"Combined PDF failed: {ex.Message}");
+                        }
                     }
                 }
 
-                if (dwgJobs.Count > 0)
+                if (!cancelled && dwgJobs.Count > 0)
                 {
                     string setupName = JsonCodec.GetString(dwgCfg, "setup", string.Empty);
                     bool mergedViews = JsonCodec.GetBool(dwgCfg, "merged_views", true);
@@ -679,11 +728,13 @@ namespace Bimplot.RevitBridge
 
                     foreach (var job in dwgJobs)
                     {
+                        if (IsCancelled(isCancelled)) { cancelled = true; break; }
                         try
                         {
                             var opts = BuildDwgOptions(job.Item.SourceDoc, setupName, mergedViews, sharedCoords, acadVer);
-                            ExportSingleDwg(job.Item.SourceDoc, job.Item.View.Id, opts, job.Dest, cleanupPcp, reserver, warnings, job.Item.View.Name);
+                            ExportSingleDwg(job.Item.SourceDoc, job.Item.View.Id, opts, job.Dest, cleanupPcp, renameOnConflict, reserver, warnings, job.Item.View.Name, ref existingConflictRenames);
                             exportedFiles.Add(MakeEntry("dwg", job.Dest, job.Item));
+                            if (job.RenamedForExisting) existingConflictRenames++;
                         }
                         catch (Exception ex)
                         {
@@ -692,49 +743,80 @@ namespace Bimplot.RevitBridge
                     }
                 }
 
-                foreach (var job in imgJobs)
+                if (!cancelled)
                 {
-                    try
+                    foreach (var job in imgJobs)
                     {
-                        ExportSingleImage(job.Item.SourceDoc, job.Item.View.Id, imgFmt, imgWidthPx, imgDpi, job.Dest);
-                        exportedFiles.Add(MakeEntry(job.Ext, job.Dest, job.Item));
-                    }
-                    catch (Exception ex)
-                    {
-                        AddWarn(warnings, "image_export", $"Image failed for '{job.Item.View.Name}': {ex.Message}");
+                        if (IsCancelled(isCancelled)) { cancelled = true; break; }
+                        try
+                        {
+                            ExportSingleImage(job.Item.SourceDoc, job.Item.View.Id, imgFmt, imgWidthPx, imgDpi, job.Dest);
+                            exportedFiles.Add(MakeEntry(job.Ext, job.Dest, job.Item));
+                            if (job.RenamedForExisting) existingConflictRenames++;
+                        }
+                        catch (Exception ex)
+                        {
+                            AddWarn(warnings, "image_export", $"Image failed for '{job.Item.View.Name}': {ex.Message}");
+                        }
                     }
                 }
 
-                if (ifcJob.Enabled)
+                if (!cancelled && ifcJob.Enabled)
                 {
-                    try
+                    if (IsCancelled(isCancelled))
                     {
-                        ExportIfc(doc, ifcCfg, ifcJob.Dest);
-                        exportedFiles.Add(MakeModelEntry("ifc", ifcJob.Dest, ifcJob.FinalStem));
+                        cancelled = true;
                     }
-                    catch (Exception ex)
+                    else
                     {
-                        AddWarn(warnings, "ifc_export", $"IFC export failed: {ex.Message}");
+                        try
+                        {
+                            ExportIfc(doc, ifcCfg, ifcJob.Dest);
+                            exportedFiles.Add(MakeModelEntry("ifc", ifcJob.Dest, ifcJob.FinalStem));
+                            if (ifcJob.RenamedForExisting) existingConflictRenames++;
+                        }
+                        catch (Exception ex)
+                        {
+                            AddWarn(warnings, "ifc_export", $"IFC export failed: {ex.Message}");
+                        }
                     }
                 }
             }
 
             // 5. Post-processing (optional ZIP) — never discard finished export results on ZIP failure
             string zipPath = null;
-            if (!dryRun && JsonCodec.GetBool(postObj, "zip", false))
+            if (!dryRun && !cancelled && JsonCodec.GetBool(postObj, "zip", false))
             {
-                string candidateZip = outDir.TrimEnd('\\', '/') + ".zip";
-                try
+                if (IsCancelled(isCancelled))
                 {
-                    if (File.Exists(candidateZip)) File.Delete(candidateZip);
-                    ZipFile.CreateFromDirectory(outDir, candidateZip, CompressionLevel.Optimal, includeBaseDirectory: false);
-                    zipPath = candidateZip;
+                    cancelled = true;
                 }
-                catch (Exception ex)
+                else
                 {
-                    zipPath = null;
-                    AddWarn(warnings, "zip_export", $"ZIP creation failed for '{candidateZip}': {ex.Message}");
+                    string candidateZip = FileNaming.ResolveZipPath(outDir, renameOnConflict, File.Exists, out bool zipRenamed);
+                    try
+                    {
+                        if (!renameOnConflict && File.Exists(candidateZip))
+                            File.Delete(candidateZip);
+                        ZipFile.CreateFromDirectory(outDir, candidateZip, CompressionLevel.Optimal, includeBaseDirectory: false);
+                        zipPath = candidateZip;
+                        if (zipRenamed)
+                            existingConflictRenames++;
+                    }
+                    catch (Exception ex)
+                    {
+                        zipPath = null;
+                        AddWarn(warnings, "zip_export", $"ZIP creation failed for '{candidateZip}': {ex.Message}");
+                    }
                 }
+            }
+
+            if (existingConflictRenames > 0)
+            {
+                string msg = existingConflictRenames == 1
+                    ? "Added a suffix to 1 file because a file with the same name already existed."
+                    : $"Added a suffix to {existingConflictRenames} files because files with the same names already existed.";
+                AddWarn(warnings, "renamed", msg);
             }
 
             return new Dictionary<string, object>(StringComparer.Ordinal)
@@ -745,11 +827,14 @@ namespace Bimplot.RevitBridge
                 ["selected_count"] = selected.Count,
                 ["planned_count"] = plannedFiles.Count,
                 ["exported_count"] = exportedFiles.Count,
+                ["cancelled"] = cancelled,
                 ["zip_path"] = zipPath,
                 ["planned"] = plannedFiles,
                 ["exported"] = exportedFiles
             };
         }
+
+        private static bool IsCancelled(Func<bool> isCancelled) => isCancelled != null && isCancelled();
 
         private static PDFExportOptions BuildPdfOptions(Dictionary<string, object> cfg, bool isSheet, bool combine, string fileName)
         {
@@ -976,9 +1061,11 @@ namespace Bimplot.RevitBridge
             DWGExportOptions opts,
             string destPath,
             bool cleanupPcp,
+            bool renameOnConflict,
             PathReserver reserver,
             List<Dictionary<string, object>> warnings,
-            string viewName)
+            string viewName,
+            ref int existingConflictRenames)
         {
             string tempDir = CreateTempDir("dwg");
             try
@@ -998,10 +1085,13 @@ namespace Bimplot.RevitBridge
                     {
                         string xrefName = Path.GetFileName(xref);
                         string xrefDest = Path.Combine(destDir, xrefName);
-                        if (!reserver.TryReserveExact(xrefDest))
+                        if (!reserver.TryReserveExact(xrefDest, out PathRenameReason conflict))
                         {
+                            string detail = conflict == PathRenameReason.ExistingFile
+                                ? $"a file named '{xrefName}' already exists"
+                                : $"'{xrefName}' is already reserved by another file in this export";
                             AddWarn(warnings, "dwg_export",
-                                $"Skipped DWG xref '{xrefName}' for '{viewName}' because '{xrefName}' is already reserved by another file in this export.");
+                                $"Skipped DWG xref '{xrefName}' for '{viewName}' because {detail}.");
                             continue;
                         }
                         CopyToDest(xref, xrefDest);
@@ -1011,7 +1101,24 @@ namespace Bimplot.RevitBridge
                 {
                     var destDir = Path.GetDirectoryName(destPath);
                     foreach (var pcp in Directory.GetFiles(tempDir, "*.pcp"))
-                        File.Copy(pcp, Path.Combine(destDir, Path.GetFileName(pcp)), overwrite: true);
+                    {
+                        string pcpName = Path.GetFileName(pcp);
+                        if (renameOnConflict)
+                        {
+                            string pcpDest = reserver.ReserveUniqueWithReason(
+                                destDir,
+                                Path.GetFileNameWithoutExtension(pcpName),
+                                Path.GetExtension(pcpName),
+                                out PathRenameReason pcpReason);
+                            if (pcpReason == PathRenameReason.ExistingFile)
+                                existingConflictRenames++;
+                            CopyToDest(pcp, pcpDest);
+                        }
+                        else
+                        {
+                            CopyToDest(pcp, Path.Combine(destDir, pcpName));
+                        }
+                    }
                 }
             }
             finally { SafeDeleteDir(tempDir); }

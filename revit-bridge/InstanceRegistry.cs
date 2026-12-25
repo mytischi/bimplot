@@ -11,6 +11,7 @@ namespace Bimplot.RevitBridge
     {
         public const string SchemaVersion = "0.1";
         public static readonly string BridgeVersion = ResolveVersion();
+        public static readonly string[] Capabilities = { "on_conflict", "cancel_export" };
 
 #if NET8_0_OR_GREATER
         public const string TargetFramework = "net8.0-windows";
@@ -105,6 +106,7 @@ namespace Bimplot.RevitBridge
                     ["bridge"] = "bimplot",
                     ["daemon_version"] = BridgeVersion,
                     ["target_framework"] = TargetFramework,
+                    ["capabilities"] = new List<string>(Capabilities),
                     ["revit_version"] = _revitVersion,
                     ["revit_build"] = _revitBuild,
                     ["revit_name"] = _revitName,

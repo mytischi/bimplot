@@ -20,13 +20,27 @@ namespace Bimplot.RevitBridge
         public string SortPrimaryKey => IsSheet ? (Number ?? string.Empty) : (Name ?? string.Empty);
     }
 
+    internal enum PathRenameReason
+    {
+        None = 0,
+        InRunCollision = 1,
+        ExistingFile = 2
+    }
+
     /// <summary>
     /// Case-insensitive reservation set for destination paths within a single export run.
-    /// Existing files on disk from previous exports are ignored; only collisions within one run count.
+    /// Optionally treats existing files on disk as taken when an existence predicate is supplied.
     /// </summary>
     internal sealed class PathReserver
     {
+        private readonly object _sync = new object();
         private readonly HashSet<string> _reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Func<string, bool> _existsOnDisk;
+
+        public PathReserver(Func<string, bool> existsOnDisk = null)
+        {
+            _existsOnDisk = existsOnDisk;
+        }
 
         private static string NormalizeKey(string path)
         {
@@ -40,11 +54,39 @@ namespace Bimplot.RevitBridge
             return path.Replace('/', Path.DirectorySeparatorChar);
         }
 
-        public bool IsReserved(string fullPath) => _reserved.Contains(NormalizeKey(fullPath));
+        public bool IsReserved(string fullPath)
+        {
+            string key = NormalizeKey(fullPath);
+            lock (_sync)
+                return _reserved.Contains(key);
+        }
 
-        public bool TryReserveExact(string fullPath) => _reserved.Add(NormalizeKey(fullPath));
+        public bool TryReserveExact(string fullPath) => TryReserveExact(fullPath, out _);
+
+        public bool TryReserveExact(string fullPath, out PathRenameReason conflict)
+        {
+            lock (_sync)
+            {
+                if (TryReserveCore(fullPath, out bool wasReserved, out bool existedOnDisk))
+                {
+                    conflict = PathRenameReason.None;
+                    return true;
+                }
+                conflict = wasReserved
+                    ? PathRenameReason.InRunCollision
+                    : (existedOnDisk ? PathRenameReason.ExistingFile : PathRenameReason.None);
+                return false;
+            }
+        }
 
         public string ReserveUnique(string directory, string stem, string extension, out bool renamed)
+        {
+            string path = ReserveUniqueWithReason(directory, stem, extension, out PathRenameReason reason);
+            renamed = reason != PathRenameReason.None;
+            return path;
+        }
+
+        public string ReserveUniqueWithReason(string directory, string stem, string extension, out PathRenameReason reason)
         {
             string safeStem = string.IsNullOrEmpty(stem) ? "export" : stem;
             string ext = string.IsNullOrEmpty(extension)
@@ -55,26 +97,56 @@ namespace Bimplot.RevitBridge
                 ? safeStem + ext
                 : Path.Combine(directory, safeStem + ext);
 
-            if (_reserved.Add(NormalizeKey(candidate)))
+            lock (_sync)
             {
-                renamed = false;
-                return candidate;
-            }
-
-            int suffix = 2;
-            while (true)
-            {
-                string nextStem = $"{safeStem}_{suffix}";
-                candidate = string.IsNullOrEmpty(directory)
-                    ? nextStem + ext
-                    : Path.Combine(directory, nextStem + ext);
-                if (_reserved.Add(NormalizeKey(candidate)))
+                if (TryReserveCore(candidate, out bool wasReserved, out _))
                 {
-                    renamed = true;
+                    reason = PathRenameReason.None;
                     return candidate;
                 }
-                suffix++;
+
+                bool hitReserved = wasReserved;
+                int suffix = 2;
+                while (true)
+                {
+                    string nextStem = $"{safeStem}_{suffix}";
+                    candidate = string.IsNullOrEmpty(directory)
+                        ? nextStem + ext
+                        : Path.Combine(directory, nextStem + ext);
+
+                    if (TryReserveCore(candidate, out wasReserved, out _))
+                    {
+                        reason = hitReserved ? PathRenameReason.InRunCollision : PathRenameReason.ExistingFile;
+                        return candidate;
+                    }
+
+                    if (wasReserved)
+                        hitReserved = true;
+                    suffix++;
+                }
             }
+        }
+
+        private bool TryReserveCore(string fullPath, out bool wasReserved, out bool existedOnDisk)
+        {
+            string key = NormalizeKey(fullPath);
+            if (_reserved.Contains(key))
+            {
+                wasReserved = true;
+                existedOnDisk = false;
+                return false;
+            }
+
+            wasReserved = false;
+            if (_existsOnDisk != null && _existsOnDisk(key))
+            {
+                existedOnDisk = true;
+                return false;
+            }
+
+            existedOnDisk = false;
+            _reserved.Add(key);
+            return true;
         }
     }
 
@@ -290,6 +362,31 @@ namespace Bimplot.RevitBridge
             }
 
             return results;
+        }
+
+        public static string ResolveZipPath(
+            string outDir,
+            bool renameOnConflict,
+            Func<string, bool> existsOnDisk,
+            out bool renamed)
+        {
+            string trimmed = (outDir ?? string.Empty).TrimEnd('\\', '/');
+            if (!renameOnConflict)
+            {
+                renamed = false;
+                return trimmed + ".zip";
+            }
+
+            string parent = Path.GetDirectoryName(trimmed);
+            string stem = Path.GetFileName(trimmed);
+            if (string.IsNullOrEmpty(stem))
+            {
+                renamed = false;
+                return trimmed + ".zip";
+            }
+
+            var reserver = new PathReserver(existsOnDisk);
+            return reserver.ReserveUnique(parent ?? string.Empty, stem, ".zip", out renamed);
         }
     }
 }

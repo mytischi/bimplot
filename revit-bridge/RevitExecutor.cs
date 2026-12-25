@@ -29,8 +29,12 @@ namespace Bimplot.RevitBridge
         public async Task<ExecutionOutcome> ExecuteAsync(
             Func<UIApplication, List<Dictionary<string, object>>, Dictionary<string, object>> action,
             int startTimeoutMs = 60000,
-            bool suppressDialogs = true)
+            bool suppressDialogs = true,
+            ExportCancellationHandle cancellation = null)
         {
+            if (cancellation != null && cancellation.IsCancelled)
+                return ExecutionOutcome.Cancelled();
+
             if (_externalEvent == null)
             {
                 return new ExecutionOutcome
@@ -47,6 +51,10 @@ namespace Bimplot.RevitBridge
                 Action = action,
                 SuppressDialogs = suppressDialogs
             };
+            cancellation?.AttachGate(item.Gate, ExecutionOutcome.Cancelled);
+            if (item.Gate.Status == WorkItemStatus.Cancelled)
+                return await item.Gate.CompletionTask.ConfigureAwait(false);
+
             _queue.Enqueue(item);
             var status = _externalEvent.Raise();
             if (status != ExternalEventRequest.Accepted && status != ExternalEventRequest.Pending)

@@ -203,5 +203,111 @@ namespace Bimplot.RevitBridge.Tests
                 try { Directory.Delete(tempDir, true); } catch { }
             }
         }
+
+        [Fact]
+        public void PathReserver_RenameMode_SkipsExistingFilesIncludingTakenSuffix_CaseInsensitive()
+        {
+            string outDir = Path.Combine(Path.GetTempPath(), "bimplot_rename_disk");
+            var onDisk = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                Path.Combine(outDir, "SHEET_1.PDF"),
+                Path.Combine(outDir, "sheet_1_2.pdf"),
+                Path.Combine(outDir, "Sheet_2.pdf")
+            };
+
+            var reserver = new PathReserver(p => onDisk.Contains(p));
+
+            string p1 = reserver.ReserveUniqueWithReason(outDir, "Sheet_1", ".pdf", out PathRenameReason r1);
+            Assert.Equal(Path.Combine(outDir, "Sheet_1_3.pdf"), p1);
+            Assert.Equal(PathRenameReason.ExistingFile, r1);
+
+            string p2 = reserver.ReserveUniqueWithReason(outDir, "Sheet_2", ".pdf", out PathRenameReason r2);
+            Assert.Equal(Path.Combine(outDir, "Sheet_2_2.pdf"), p2);
+            Assert.Equal(PathRenameReason.ExistingFile, r2);
+
+            string p3 = reserver.ReserveUniqueWithReason(outDir, "Sheet_3", ".pdf", out PathRenameReason r3);
+            Assert.Equal(Path.Combine(outDir, "Sheet_3.pdf"), p3);
+            Assert.Equal(PathRenameReason.None, r3);
+        }
+
+        [Fact]
+        public void PathReserver_RenameMode_MixedDiskConflictsAndInRunCollisions()
+        {
+            string outDir = Path.Combine(Path.GetTempPath(), "bimplot_rename_mixed");
+            var onDisk = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                Path.Combine(outDir, "A.pdf"),
+                Path.Combine(outDir, "B_2.pdf")
+            };
+
+            var reserver = new PathReserver(p => onDisk.Contains(p));
+
+            // First "A" hits disk A.pdf -> gets A_2.pdf (ExistingFile)
+            string a1 = reserver.ReserveUniqueWithReason(outDir, "A", ".pdf", out PathRenameReason ra1);
+            Assert.Equal(Path.Combine(outDir, "A_2.pdf"), a1);
+            Assert.Equal(PathRenameReason.ExistingFile, ra1);
+
+            // Second "A" hits disk A.pdf AND reserved A_2.pdf -> gets A_3.pdf (InRunCollision)
+            string a2 = reserver.ReserveUniqueWithReason(outDir, "a", ".PDF", out PathRenameReason ra2);
+            Assert.Equal(Path.Combine(outDir, "a_3.PDF"), a2);
+            Assert.Equal(PathRenameReason.InRunCollision, ra2);
+
+            // First "B" is free on disk -> gets B.pdf (None)
+            string b1 = reserver.ReserveUniqueWithReason(outDir, "B", ".pdf", out PathRenameReason rb1);
+            Assert.Equal(Path.Combine(outDir, "B.pdf"), b1);
+            Assert.Equal(PathRenameReason.None, rb1);
+
+            // Second "B" collides with reserved B.pdf, skips disk B_2.pdf -> gets B_3.pdf (InRunCollision)
+            string b2 = reserver.ReserveUniqueWithReason(outDir, "B", ".pdf", out PathRenameReason rb2);
+            Assert.Equal(Path.Combine(outDir, "B_3.pdf"), b2);
+            Assert.Equal(PathRenameReason.InRunCollision, rb2);
+        }
+
+        [Fact]
+        public void PathReserver_RenameMode_DwgXrefNeverOverwritesExistingFileOnDisk()
+        {
+            string outDir = Path.Combine(Path.GetTempPath(), "bimplot_rename_xref");
+            string existingXref = Path.Combine(outDir, "out-FloorPlan_L1.dwg");
+            var onDisk = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { existingXref };
+
+            var reserver = new PathReserver(p => onDisk.Contains(p));
+
+            // Xref already on disk is refused with ExistingFile reason
+            Assert.False(reserver.TryReserveExact(Path.Combine(outDir, "OUT-FLOORPLAN_L1.DWG"), out PathRenameReason c1));
+            Assert.Equal(PathRenameReason.ExistingFile, c1);
+
+            // Free xref is reserved once; second attempt is refused with InRunCollision reason
+            string freshXref = Path.Combine(outDir, "out-FloorPlan_L2.dwg");
+            Assert.True(reserver.TryReserveExact(freshXref, out PathRenameReason c2));
+            Assert.Equal(PathRenameReason.None, c2);
+            Assert.False(reserver.TryReserveExact(freshXref, out PathRenameReason c3));
+            Assert.Equal(PathRenameReason.InRunCollision, c3);
+        }
+
+        [Fact]
+        public void ResolveZipPath_FollowsConflictModeAndSkipsTakenSuffixes()
+        {
+            string outDir = Path.Combine(Path.GetTempPath(), "bimplot_zip_out", "Package.v1");
+            var onDisk = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                outDir + ".zip",
+                outDir + "_2.zip"
+            };
+
+            // Replace mode keeps exact <out_dir>.zip even if it exists on disk
+            string replaceZip = FileNaming.ResolveZipPath(outDir, renameOnConflict: false, p => onDisk.Contains(p), out bool replaceRenamed);
+            Assert.Equal(outDir + ".zip", replaceZip);
+            Assert.False(replaceRenamed);
+
+            // Rename mode picks first free suffix while preserving dots in folder name
+            string renameZip = FileNaming.ResolveZipPath(outDir + Path.DirectorySeparatorChar, renameOnConflict: true, p => onDisk.Contains(p), out bool renameRenamed);
+            Assert.Equal(outDir + "_3.zip", renameZip);
+            Assert.True(renameRenamed);
+
+            // Rename mode with no existing zip keeps <out_dir>.zip
+            string freshZip = FileNaming.ResolveZipPath(outDir, renameOnConflict: true, _ => false, out bool freshRenamed);
+            Assert.Equal(outDir + ".zip", freshZip);
+            Assert.False(freshRenamed);
+        }
     }
 }
