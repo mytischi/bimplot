@@ -24,11 +24,10 @@ Technical details go to `docs/commands.md` (formats, commands), `docs/developmen
 
 Every PR into `main` from a branch of this repository is reviewed automatically by a separate agent.
 
-- Do not merge your own PR. The reviewer merges it when the review and CI pass.
+- Do not merge your own PR. When the review and CI pass, the reviewer posts a short summary and a merge recommendation; the maintainer merges the PR manually.
 - If the reviewer sends findings, fix them on the same branch and push. The push starts a new review.
   If a finding is wrong, explain why in the PR.
 - Drafts are not reviewed. Mark the PR ready when it is finished.
-- A PR that changes `README.md` waits for the maintainer after the review.
 
 ## Agent skill
 
