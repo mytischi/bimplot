@@ -1,6 +1,8 @@
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -9,6 +11,63 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const LONG_EXPORT_TIMEOUT_MS: u64 = 21_600_000;
 pub const EXPORT_START_TIMEOUT_MS: u64 = 60_000;
+pub const CANCEL_CONNECT_TIMEOUT_MS: u64 = 5_000;
+
+pub const CAP_ON_CONFLICT: &str = "on_conflict";
+pub const CAP_CANCEL_EXPORT: &str = "cancel_export";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum OnConflict {
+    #[default]
+    Replace,
+    Rename,
+}
+
+impl OnConflict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OnConflict::Replace => "replace",
+            OnConflict::Rename => "rename",
+        }
+    }
+
+    /// Parses a request param where absent or unknown values fall back to `replace`.
+    pub fn from_param(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("rename") => OnConflict::Rename,
+            _ => OnConflict::Replace,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipeError {
+    pub code: Option<String>,
+    pub message: String,
+}
+
+impl PipeError {
+    pub fn transport(message: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.code
+            .as_deref()
+            .map(|c| c.eq_ignore_ascii_case("CANCELLED"))
+            .unwrap_or(false)
+    }
+}
+
+impl fmt::Display for PipeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExportFailure {
@@ -50,6 +109,29 @@ pub struct LiveTarget {
     pub live_initialized: Option<bool>,
     pub live_active_document: Option<String>,
     pub source_bridge: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+impl LiveTarget {
+    pub fn has_capability(&self, cap: &str) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(cap))
+    }
+}
+
+pub fn ensure_on_conflict_supported(
+    target: &LiveTarget,
+    on_conflict: OnConflict,
+) -> Result<(), String> {
+    if on_conflict == OnConflict::Rename && !target.has_capability(CAP_ON_CONFLICT) {
+        return Err(
+            "Update the bimplot bridge in Revit to keep existing files (rename mode). This Revit session uses an older bridge that would overwrite existing files."
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 fn instance_dirs() -> Vec<(&'static str, PathBuf)> {
@@ -99,6 +181,16 @@ pub fn probe_targets() -> Vec<LiveTarget> {
                         .and_then(|r| r.get("active_document"))
                         .and_then(Value::as_str)
                         .map(|s| s.to_string());
+                    let capabilities = res
+                        .and_then(|r| r.get("capabilities"))
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(|s| s.to_string())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
                     by_pid.insert(
                         meta.pid,
                         LiveTarget {
@@ -108,6 +200,7 @@ pub fn probe_targets() -> Vec<LiveTarget> {
                             live_initialized: init,
                             live_active_document: active_doc,
                             source_bridge: source.to_string(),
+                            capabilities,
                         },
                     );
                 }
@@ -119,6 +212,7 @@ pub fn probe_targets() -> Vec<LiveTarget> {
                         live_initialized: None,
                         live_active_document: None,
                         source_bridge: source.to_string(),
+                        capabilities: Vec::new(),
                     });
                 }
             }
@@ -211,13 +305,49 @@ pub fn apply_long_export_timeouts(params: &mut Value) {
     }
 }
 
-pub fn call_long_export(
+pub fn attach_export_options(
+    params: &mut Value,
+    on_conflict: Option<OnConflict>,
+    export_id: Option<&str>,
+) {
+    if let Some(obj) = params.as_object_mut() {
+        if let Some(mode) = on_conflict {
+            obj.insert("on_conflict".to_string(), json!(mode.as_str()));
+        }
+        if let Some(id) = export_id.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("export_id".to_string(), json!(id));
+        }
+    }
+}
+
+pub fn call_long_export_raw(
     pipe_name: &str,
     method: &str,
     mut params: Value,
-) -> Result<Value, String> {
+) -> Result<Value, PipeError> {
     apply_long_export_timeouts(&mut params);
-    call_pipe(pipe_name, method, params, EXPORT_START_TIMEOUT_MS)
+    call_pipe_raw(pipe_name, method, params, EXPORT_START_TIMEOUT_MS)
+}
+
+pub fn call_long_export(
+    pipe_name: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    call_long_export_raw(pipe_name, method, params).map_err(|e| e.message)
+}
+
+pub fn send_cancel_export(pipe_name: &str, export_id: &str) -> Result<bool, PipeError> {
+    let resp = call_pipe_raw(
+        pipe_name,
+        "cancel_export",
+        json!({ "export_id": export_id }),
+        CANCEL_CONNECT_TIMEOUT_MS,
+    )?;
+    Ok(resp
+        .pointer("/result/cancelled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false))
 }
 
 fn is_failure_warning_source(source: &str) -> bool {
@@ -292,7 +422,7 @@ pub fn extract_warnings(resp: &Value) -> (Vec<ExportFailure>, Vec<String>) {
 }
 
 /// Shared normalization for `batch_export` RPC responses used by both CLI and GUI.
-/// Returns `result` augmented with `failures`, `notices`, and `failed_count`.
+/// Returns `result` augmented with `failures`, `notices`, `failed_count`, and `cancelled`.
 pub fn finalize_batch_export_response(resp: &Value) -> Value {
     let mut obj = resp
         .get("result")
@@ -302,10 +432,14 @@ pub fn finalize_batch_export_response(resp: &Value) -> Value {
 
     let (failures, notices) = extract_warnings(resp);
     let dry_run = obj.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let cancelled = obj.get("cancelled").and_then(Value::as_bool).unwrap_or(false);
     let planned = obj.get("planned_count").and_then(Value::as_u64).unwrap_or(0) as usize;
     let exported = obj.get("exported_count").and_then(Value::as_u64).unwrap_or(0) as usize;
     let failed_count = if dry_run {
         0
+    } else if cancelled {
+        // Unreached files after cancellation are not failures.
+        failures.len()
     } else {
         failures.len().max(planned.saturating_sub(exported))
     };
@@ -313,15 +447,29 @@ pub fn finalize_batch_export_response(resp: &Value) -> Value {
     obj.insert("failures".to_string(), json!(failures));
     obj.insert("notices".to_string(), json!(notices));
     obj.insert("failed_count".to_string(), json!(failed_count));
+    obj.insert("cancelled".to_string(), json!(cancelled));
     Value::Object(obj)
 }
 
-pub fn call_pipe(
+pub fn cancelled_batch_export_result(out_dir: &str) -> Value {
+    json!({
+        "out_dir": out_dir,
+        "dry_run": false,
+        "planned_count": 0,
+        "exported_count": 0,
+        "failed_count": 0,
+        "failures": [],
+        "notices": [],
+        "cancelled": true
+    })
+}
+
+pub fn call_pipe_raw(
     pipe_name: &str,
     method: &str,
     params: Value,
     connect_timeout_ms: u64,
-) -> Result<Value, String> {
+) -> Result<Value, PipeError> {
     let pipe_path = format!(r"\\.\pipe\{}", pipe_name);
     let deadline = Instant::now() + Duration::from_millis(connect_timeout_ms);
 
@@ -334,7 +482,10 @@ pub fn call_pipe(
                     thread::sleep(Duration::from_millis(25));
                     continue;
                 }
-                return Err(format!("Failed connecting to '{}': {}", pipe_path, e));
+                return Err(PipeError::transport(format!(
+                    "Failed connecting to '{}': {}",
+                    pipe_path, e
+                )));
             }
         }
     };
@@ -348,33 +499,51 @@ pub fn call_pipe(
         "method": method,
         "params": params
     });
-    let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+    let mut line = serde_json::to_string(&req).map_err(|e| PipeError::transport(e.to_string()))?;
     line.push('\n');
 
     pipe.write_all(line.as_bytes())
-        .map_err(|e| format!("Failed writing RPC request: {}", e))?;
+        .map_err(|e| PipeError::transport(format!("Failed writing RPC request: {}", e)))?;
     pipe.flush()
-        .map_err(|e| format!("Failed flushing RPC request: {}", e))?;
+        .map_err(|e| PipeError::transport(format!("Failed flushing RPC request: {}", e)))?;
 
     let mut reader = BufReader::new(pipe);
     let mut resp_line = String::new();
     let n = reader
         .read_line(&mut resp_line)
-        .map_err(|e| format!("Failed reading RPC response: {}", e))?;
+        .map_err(|e| PipeError::transport(format!("Failed reading RPC response: {}", e)))?;
     if n == 0 {
-        return Err("Revit bridge closed Named Pipe without a response.".to_string());
+        return Err(PipeError::transport(
+            "Revit bridge closed Named Pipe without a response.",
+        ));
     }
 
-    let resp: Value = serde_json::from_str(&resp_line)
-        .map_err(|e| format!("Malformed JSON response from Revit bridge: {}", e))?;
+    let resp: Value = serde_json::from_str(&resp_line).map_err(|e| {
+        PipeError::transport(format!("Malformed JSON response from Revit bridge: {}", e))
+    })?;
     if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        let code = resp
+            .pointer("/error/code")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let msg = resp
             .pointer("/error/message")
             .and_then(Value::as_str)
-            .unwrap_or("Unknown Revit bridge error");
-        return Err(msg.to_string());
+            .unwrap_or("Unknown Revit bridge error")
+            .to_string();
+        return Err(PipeError { code, message: msg });
     }
     Ok(resp)
+}
+
+pub fn call_pipe(
+    pipe_name: &str,
+    method: &str,
+    params: Value,
+    connect_timeout_ms: u64,
+) -> Result<Value, String> {
+    call_pipe_raw(pipe_name, method, params, connect_timeout_ms).map_err(|e| e.message)
 }
 
 #[cfg(test)]
@@ -404,6 +573,7 @@ mod tests {
             live_initialized: Some(true),
             live_active_document: Some(doc.into()),
             source_bridge: "bimplot".into(),
+            capabilities: Vec::new(),
         }
     }
 
@@ -469,6 +639,77 @@ mod tests {
         let out_dry = finalize_batch_export_response(&dry);
         assert_eq!(out_dry["failed_count"], json!(0));
         assert_eq!(out_dry["notices"], json!(["Rev is empty"]));
+        assert_eq!(out_dry["cancelled"], json!(false));
+
+        // Cancelled export counts only real failures, never unreached files
+        let cancelled_clean = json!({
+            "ok": true,
+            "result": {
+                "dry_run": false,
+                "planned_count": 5,
+                "exported_count": 2,
+                "cancelled": true
+            },
+            "warnings": []
+        });
+        let out_cancel_clean = finalize_batch_export_response(&cancelled_clean);
+        assert_eq!(out_cancel_clean["cancelled"], json!(true));
+        assert_eq!(out_cancel_clean["failed_count"], json!(0));
+
+        let cancelled_with_failure = json!({
+            "ok": true,
+            "result": {
+                "dry_run": false,
+                "planned_count": 5,
+                "exported_count": 1,
+                "cancelled": true
+            },
+            "warnings": [
+                { "source": "pdf_export", "message": "Sheet A-101 failed" },
+                { "source": "dwg_setup", "message": "Fallback setup" }
+            ]
+        });
+        let out_cancel_fail = finalize_batch_export_response(&cancelled_with_failure);
+        assert_eq!(out_cancel_fail["cancelled"], json!(true));
+        assert_eq!(out_cancel_fail["failed_count"], json!(1));
+        assert_eq!(out_cancel_fail["notices"], json!(["Fallback setup"]));
+    }
+
+    #[test]
+    fn pipe_error_cancelled_matches_code_only_and_capability_guards_rename() {
+        let by_code = PipeError {
+            code: Some("CANCELLED".into()),
+            message: "Removed from queue".into(),
+        };
+        assert!(by_code.is_cancelled());
+
+        let by_msg_only = PipeError {
+            code: Some("REVIT_API_ERROR".into()),
+            message: "Export cancelled by user dialog".into(),
+        };
+        assert!(!by_msg_only.is_cancelled());
+
+        let no_code = PipeError::transport("cancelled");
+        assert!(!no_code.is_cancelled());
+
+        let old_target = make_target(2001, "2026", "Model.rvt");
+        assert!(ensure_on_conflict_supported(&old_target, OnConflict::Replace).is_ok());
+        let err = ensure_on_conflict_supported(&old_target, OnConflict::Rename).unwrap_err();
+        assert!(err.contains("Update the bimplot bridge in Revit"));
+
+        let mut new_target = make_target(2002, "2026", "Model.rvt");
+        new_target.capabilities = vec![CAP_ON_CONFLICT.into(), CAP_CANCEL_EXPORT.into()];
+        assert!(ensure_on_conflict_supported(&new_target, OnConflict::Rename).is_ok());
+
+        let mut params = json!({ "dry_run": false });
+        attach_export_options(&mut params, Some(OnConflict::Rename), Some("exp-42"));
+        assert_eq!(params["on_conflict"], json!("rename"));
+        assert_eq!(params["export_id"], json!("exp-42"));
+
+        assert_eq!(OnConflict::from_param(Some("rename")), OnConflict::Rename);
+        assert_eq!(OnConflict::from_param(Some("replace")), OnConflict::Replace);
+        assert_eq!(OnConflict::from_param(Some("unknown")), OnConflict::Replace);
+        assert_eq!(OnConflict::from_param(None), OnConflict::Replace);
     }
 
     #[test]

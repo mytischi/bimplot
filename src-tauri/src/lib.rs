@@ -6,25 +6,516 @@ pub mod update;
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use pipe::{
-    call_long_export, call_pipe, extract_warnings, finalize_batch_export_response, probe_targets,
-    resolve_target, ExpectedDocument, LiveTarget,
+    attach_export_options, call_long_export_raw, call_pipe, cancelled_batch_export_result,
+    ensure_on_conflict_supported, extract_warnings, finalize_batch_export_response, probe_targets,
+    resolve_target, send_cancel_export, ExpectedDocument, LiveTarget, OnConflict,
+    CAP_CANCEL_EXPORT, CAP_ON_CONFLICT,
 };
 use presets::{
     list_presets, load_preset_from_path, preset_to_rpc_params, save_user_preset, watch_dirs,
     write_preset_to_path, ExportPreset,
 };
-use schedules::{export_schedules, ScheduleExportResult, ScheduleTable};
+use schedules::{
+    cancelled_schedule_export_result, check_schedule_conflicts, export_schedules, sibling_zip_path,
+    ScheduleCatalogItem, ScheduleExportResult, ScheduleTable,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConflictCheckResult {
+    pub existing: Vec<String>,
+    pub planned_count: usize,
+    pub can_rename: bool,
+    pub cancelled: bool,
+}
+
+struct ActiveExportEntry {
+    token: u64,
+    cancelled: Arc<AtomicBool>,
+    pipe_name: Option<String>,
+    can_cancel_bridge: bool,
+    local_cancellable: bool,
+}
+
+#[derive(Default)]
+pub struct ExportRegistry {
+    next_token: AtomicU64,
+    entries: Mutex<HashMap<String, ActiveExportEntry>>,
+}
+
+pub struct ActiveExportGuard {
+    registry: Option<Arc<ExportRegistry>>,
+    export_id: Option<String>,
+    token: u64,
+    flag: Arc<AtomicBool>,
+}
+
+impl ActiveExportGuard {
+    pub fn flag(&self) -> &AtomicBool {
+        &self.flag
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    /// Atomically binds the resolved Revit pipe to this running export and returns
+    /// whether a cancel request already arrived before the RPC was sent.
+    pub fn set_target(
+        &self,
+        pipe_name: String,
+        can_cancel_bridge: bool,
+        local_cancellable: bool,
+    ) -> bool {
+        if let (Some(reg), Some(id)) = (&self.registry, &self.export_id) {
+            if let Ok(mut guard) = reg.entries.lock() {
+                if let Some(entry) = guard.get_mut(id) {
+                    if entry.token == self.token {
+                        entry.pipe_name = Some(pipe_name);
+                        entry.can_cancel_bridge = can_cancel_bridge;
+                        entry.local_cancellable = local_cancellable;
+                        return entry.cancelled.load(Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+        self.flag.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for ActiveExportGuard {
+    fn drop(&mut self) {
+        if let (Some(reg), Some(id)) = (&self.registry, &self.export_id) {
+            if let Ok(mut guard) = reg.entries.lock() {
+                if guard.get(id).map(|e| e.token) == Some(self.token) {
+                    guard.remove(id);
+                }
+            }
+        }
+    }
+}
+
+impl ExportRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(self: &Arc<Self>, export_id: Option<&str>) -> ActiveExportGuard {
+        let flag = Arc::new(AtomicBool::new(false));
+        let cleaned = export_id.map(str::trim).filter(|s| !s.is_empty());
+        let Some(id) = cleaned else {
+            return ActiveExportGuard {
+                registry: None,
+                export_id: None,
+                token: 0,
+                flag,
+            };
+        };
+
+        let token = self.next_token.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.insert(
+                id.to_string(),
+                ActiveExportEntry {
+                    token,
+                    cancelled: Arc::clone(&flag),
+                    pipe_name: None,
+                    can_cancel_bridge: false,
+                    local_cancellable: true,
+                },
+            );
+        }
+
+        ActiveExportGuard {
+            registry: Some(Arc::clone(self)),
+            export_id: Some(id.to_string()),
+            token,
+            flag,
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.entries.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    fn is_active(&self, export_id: &str) -> bool {
+        self.entries
+            .lock()
+            .map(|g| g.contains_key(export_id))
+            .unwrap_or(false)
+    }
+
+    fn cancel_local(&self, export_id: &str) -> (bool, Option<(String, bool)>, bool) {
+        let Ok(guard) = self.entries.lock() else {
+            return (false, None, false);
+        };
+        if let Some(entry) = guard.get(export_id) {
+            entry.cancelled.store(true, Ordering::SeqCst);
+            let target = entry
+                .pipe_name
+                .as_ref()
+                .map(|p| (p.clone(), entry.can_cancel_bridge));
+            (true, target, entry.local_cancellable)
+        } else {
+            (false, None, false)
+        }
+    }
+}
 
 pub struct AppState {
     pub initial_target: Mutex<Option<String>>,
     pub watcher: Mutex<Option<RecommendedWatcher>>,
     pub watched_dirs: Mutex<HashSet<PathBuf>>,
+    pub exports: Arc<ExportRegistry>,
+}
+
+pub fn out_dir_has_token(out_dir: &str) -> bool {
+    if let Some(open) = out_dir.find('{') {
+        out_dir[open + 1..].contains('}')
+    } else {
+        false
+    }
+}
+
+pub fn dir_is_missing_or_empty(path: &Path) -> bool {
+    if !path.exists() {
+        return true;
+    }
+    if !path.is_dir() {
+        return false;
+    }
+    std::fs::read_dir(path)
+        .map(|mut it| it.next().is_none())
+        .unwrap_or(false)
+}
+
+pub fn should_skip_conflict_rpc(out_dir: &str, make_zip: bool) -> bool {
+    if out_dir_has_token(out_dir) {
+        return false;
+    }
+    if !dir_is_missing_or_empty(Path::new(out_dir)) {
+        return false;
+    }
+    if make_zip && sibling_zip_path(Path::new(out_dir)).exists() {
+        return false;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_export_conflicts_sync(
+    guard: ActiveExportGuard,
+    target: Option<&str>,
+    preset: &ExportPreset,
+    out_dir: &str,
+    selected_ids: &[i64],
+    expected_document: Option<ExpectedDocument>,
+    export_id: Option<&str>,
+    schedule_items: Option<&[ScheduleCatalogItem]>,
+) -> Result<ConflictCheckResult, String> {
+    if preset.scope.eq_ignore_ascii_case("schedules") {
+        let items: Vec<ScheduleCatalogItem> = match schedule_items {
+            Some(list) if !selected_ids.is_empty() => {
+                let wanted: HashSet<i64> = selected_ids.iter().copied().collect();
+                list.iter()
+                    .filter(|item| wanted.contains(&item.id))
+                    .cloned()
+                    .collect()
+            }
+            Some(list) => list.to_vec(),
+            None => Vec::new(),
+        };
+        let (existing, planned_count) = check_schedule_conflicts(
+            &items,
+            &preset.schedule_formats,
+            &preset.schedules,
+            Path::new(out_dir),
+            preset.folder_by_format,
+            preset.zip,
+        );
+        return Ok(ConflictCheckResult {
+            existing,
+            planned_count,
+            can_rename: true,
+            cancelled: false,
+        });
+    }
+
+    let t = resolve_target(target)?;
+    let can_rename = t.has_capability(CAP_ON_CONFLICT);
+    let can_cancel = t.has_capability(CAP_CANCEL_EXPORT);
+
+    if guard.set_target(t.meta.pipe_name.clone(), can_cancel, false) {
+        return Ok(ConflictCheckResult {
+            existing: Vec::new(),
+            planned_count: 0,
+            can_rename,
+            cancelled: true,
+        });
+    }
+
+    if should_skip_conflict_rpc(out_dir, preset.zip) {
+        return Ok(ConflictCheckResult {
+            existing: Vec::new(),
+            planned_count: 0,
+            can_rename,
+            cancelled: false,
+        });
+    }
+
+    let mut params = preset_to_rpc_params(preset, out_dir, selected_ids, true);
+    attach_export_options(&mut params, Some(OnConflict::Replace), export_id);
+    if let Some(doc) = expected_document {
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("expected_document".to_string(), json!(doc));
+        }
+    }
+
+    let resp = match call_long_export_raw(&t.meta.pipe_name, "batch_export", params) {
+        Ok(r) => r,
+        Err(err) if err.is_cancelled() => {
+            return Ok(ConflictCheckResult {
+                existing: Vec::new(),
+                planned_count: 0,
+                can_rename,
+                cancelled: true,
+            });
+        }
+        Err(err) => return Err(err.message),
+    };
+
+    if resp
+        .pointer("/result/cancelled")
+        .and_then(Value::as_bool)
+        == Some(true)
+        || guard.is_cancelled()
+    {
+        return Ok(ConflictCheckResult {
+            existing: Vec::new(),
+            planned_count: 0,
+            can_rename,
+            cancelled: true,
+        });
+    }
+
+    let planned = resp.pointer("/result/planned").and_then(Value::as_array);
+    let planned_count = resp
+        .pointer("/result/planned_count")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or_else(|| planned.map(Vec::len).unwrap_or(0));
+
+    let mut existing = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if let Some(items) = planned {
+        for item in items {
+            if let Some(p) = item.get("path").and_then(Value::as_str) {
+                if !p.is_empty() && Path::new(p).exists() {
+                    let key = p.replace('/', "\\").to_lowercase();
+                    if seen.insert(key) {
+                        existing.push(p.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if preset.zip {
+        let effective_out = resp
+            .pointer("/result/out_dir")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(out_dir);
+        let zp = sibling_zip_path(Path::new(effective_out));
+        if zp.exists() {
+            let zp_str = zp.to_string_lossy().to_string();
+            let key = zp_str.replace('/', "\\").to_lowercase();
+            if seen.insert(key) {
+                existing.push(zp_str);
+            }
+        }
+    }
+
+    Ok(ConflictCheckResult {
+        existing,
+        planned_count,
+        can_rename,
+        cancelled: false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_batch_export_sync(
+    guard: ActiveExportGuard,
+    target: Option<&str>,
+    preset: &ExportPreset,
+    out_dir: &str,
+    selected_ids: &[i64],
+    expected_document: Option<ExpectedDocument>,
+    on_conflict: OnConflict,
+    export_id: Option<&str>,
+) -> Result<Value, String> {
+    let t = resolve_target(target)?;
+    ensure_on_conflict_supported(&t, on_conflict)?;
+    let can_cancel = t.has_capability(CAP_CANCEL_EXPORT);
+
+    if guard.set_target(t.meta.pipe_name.clone(), can_cancel, false) {
+        return Ok(cancelled_batch_export_result(out_dir));
+    }
+
+    let mut params = preset_to_rpc_params(preset, out_dir, selected_ids, false);
+    attach_export_options(&mut params, Some(on_conflict), export_id);
+    if let Some(doc) = expected_document {
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("expected_document".to_string(), json!(doc));
+        }
+    }
+
+    match call_long_export_raw(&t.meta.pipe_name, "batch_export", params) {
+        Ok(resp) => Ok(finalize_batch_export_response(&resp)),
+        Err(err) if err.is_cancelled() => Ok(cancelled_batch_export_result(out_dir)),
+        Err(err) => Err(err.message),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_schedules_export_sync(
+    guard: ActiveExportGuard,
+    target: Option<&str>,
+    preset: &ExportPreset,
+    out_dir: &str,
+    selected_ids: &[i64],
+    expected_document: Option<ExpectedDocument>,
+    on_conflict: OnConflict,
+    export_id: Option<&str>,
+) -> Result<ScheduleExportResult, String> {
+    let t = resolve_target(target)?;
+    let can_cancel = t.has_capability(CAP_CANCEL_EXPORT);
+
+    if guard.set_target(t.meta.pipe_name.clone(), can_cancel, true) {
+        return Ok(cancelled_schedule_export_result(Path::new(out_dir)));
+    }
+
+    let mut params = json!({ "ids": selected_ids });
+    attach_export_options(&mut params, None, export_id);
+    if let Some(doc) = expected_document {
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("expected_document".to_string(), json!(doc));
+        }
+    }
+
+    let resp = match call_long_export_raw(&t.meta.pipe_name, "export_schedules_data", params) {
+        Ok(r) => r,
+        Err(err) if err.is_cancelled() => {
+            return Ok(cancelled_schedule_export_result(Path::new(out_dir)));
+        }
+        Err(err) => {
+            let msg = err.message;
+            if (t.source_bridge == "bimmux" || t.source_bridge == "bimpipe")
+                && (msg.to_lowercase().contains("unknown")
+                    || msg.to_lowercase().contains("method")
+                    || msg.to_lowercase().contains("not found"))
+            {
+                return Err(
+                    "Connected to bimmux daemon without schedule table API. Install & restart Revit with Bimplot.RevitBridge to export native XLSX / CSV / TXT / MD schedules."
+                        .to_string(),
+                );
+            }
+            return Err(msg);
+        }
+    };
+
+    if guard.is_cancelled() {
+        return Ok(cancelled_schedule_export_result(Path::new(out_dir)));
+    }
+
+    let scheds_val = resp
+        .pointer("/result/schedules")
+        .cloned()
+        .unwrap_or(Value::Array(Vec::new()));
+    let tables: Vec<ScheduleTable> = serde_json::from_value(scheds_val)
+        .map_err(|e| format!("Failed parsing schedule data from Revit: {}", e))?;
+    let mut result = export_schedules(
+        &tables,
+        &preset.schedule_formats,
+        &preset.schedules,
+        Path::new(out_dir),
+        preset.folder_by_format,
+        preset.zip,
+        on_conflict,
+        Some(guard.flag()),
+    )?;
+    let (warn_failures, warn_notices) = extract_warnings(&resp);
+    if !warn_failures.is_empty() || !warn_notices.is_empty() {
+        result.failures.extend(warn_failures);
+        result.notices.extend(warn_notices);
+        result.failed_count = result.failures.len();
+    }
+    Ok(result)
+}
+
+pub fn cancel_export_sync(
+    registry: &ExportRegistry,
+    target: Option<&str>,
+    export_id: &str,
+) -> Result<bool, String> {
+    let id = export_id.trim();
+    if id.is_empty() {
+        return Ok(false);
+    }
+
+    let (found_local, registered_target, local_cancellable) = registry.cancel_local(id);
+
+    let target_pipe = match registered_target {
+        Some(pair) => Some(pair),
+        None if found_local => {
+            // Export has not bound a Revit pipe yet; the local flag will abort it before any RPC.
+            return Ok(true);
+        }
+        None => resolve_target(target).ok().map(|t| {
+            let can_cancel = t.has_capability(CAP_CANCEL_EXPORT);
+            (t.meta.pipe_name, can_cancel)
+        }),
+    };
+
+    if let Some((pipe_name, can_cancel_bridge)) = target_pipe {
+        if can_cancel_bridge {
+            let mut reply = send_cancel_export(&pipe_name, id);
+            // The cancel can overtake the export request on its own connection. Ask again
+            // while this export is still registered here, so that the click is not lost.
+            let mut retries = 10;
+            while found_local && retries > 0 && matches!(reply, Ok(false)) && registry.is_active(id)
+            {
+                std::thread::sleep(Duration::from_millis(200));
+                reply = send_cancel_export(&pipe_name, id);
+                retries -= 1;
+            }
+            match reply {
+                Ok(bridge_cancelled) => {
+                    return Ok(bridge_cancelled || (found_local && local_cancellable));
+                }
+                Err(err) => {
+                    if found_local && local_cancellable {
+                        return Ok(true);
+                    }
+                    if !found_local {
+                        return Err(err.message);
+                    }
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    Ok(found_local && local_cancellable)
 }
 
 #[tauri::command]
@@ -129,81 +620,103 @@ fn export_preset_file(preset: ExportPreset, path: String) -> Result<(), String> 
 }
 
 #[tauri::command]
-async fn run_batch_export(
+#[allow(clippy::too_many_arguments)]
+async fn check_export_conflicts(
+    state: State<'_, AppState>,
     target: Option<String>,
     preset: ExportPreset,
     out_dir: String,
     selected_ids: Vec<i64>,
     expected_document: Option<ExpectedDocument>,
-) -> Result<Value, String> {
+    export_id: Option<String>,
+    schedule_items: Option<Vec<ScheduleCatalogItem>>,
+) -> Result<ConflictCheckResult, String> {
+    let guard = state.exports.register(export_id.as_deref());
     tauri::async_runtime::spawn_blocking(move || {
-        let t = resolve_target(target.as_deref())?;
-        let mut params = preset_to_rpc_params(&preset, &out_dir, &selected_ids, false);
-        if let Some(doc) = expected_document {
-            if let Some(obj) = params.as_object_mut() {
-                obj.insert("expected_document".to_string(), json!(doc));
-            }
-        }
-        let resp = call_long_export(&t.meta.pipe_name, "batch_export", params)?;
-        Ok(finalize_batch_export_response(&resp))
+        check_export_conflicts_sync(
+            guard,
+            target.as_deref(),
+            &preset,
+            &out_dir,
+            &selected_ids,
+            expected_document,
+            export_id.as_deref(),
+            schedule_items.as_deref(),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn run_schedules_export(
+#[allow(clippy::too_many_arguments)]
+async fn run_batch_export(
+    state: State<'_, AppState>,
     target: Option<String>,
     preset: ExportPreset,
     out_dir: String,
     selected_ids: Vec<i64>,
     expected_document: Option<ExpectedDocument>,
-) -> Result<ScheduleExportResult, String> {
+    on_conflict: Option<String>,
+    export_id: Option<String>,
+) -> Result<Value, String> {
+    let conflict_mode = OnConflict::from_param(on_conflict.as_deref());
+    let guard = state.exports.register(export_id.as_deref());
     tauri::async_runtime::spawn_blocking(move || {
-        let t = resolve_target(target.as_deref())?;
-        let mut params = json!({ "ids": selected_ids });
-        if let Some(doc) = expected_document {
-            if let Some(obj) = params.as_object_mut() {
-                obj.insert("expected_document".to_string(), json!(doc));
-            }
-        }
-        let resp = match call_long_export(&t.meta.pipe_name, "export_schedules_data", params) {
-            Ok(r) => r,
-            Err(err) => {
-                if (t.source_bridge == "bimmux" || t.source_bridge == "bimpipe")
-                    && (err.to_lowercase().contains("unknown")
-                        || err.to_lowercase().contains("method")
-                        || err.to_lowercase().contains("not found"))
-                {
-                    return Err(
-                        "Connected to bimmux daemon without schedule table API. Install & restart Revit with Bimplot.RevitBridge to export native XLSX / CSV / TXT / MD schedules."
-                            .to_string(),
-                    );
-                }
-                return Err(err);
-            }
-        };
-        let scheds_val = resp
-            .pointer("/result/schedules")
-            .cloned()
-            .unwrap_or(Value::Array(Vec::new()));
-        let tables: Vec<ScheduleTable> = serde_json::from_value(scheds_val)
-            .map_err(|e| format!("Failed parsing schedule data from Revit: {}", e))?;
-        let mut result = export_schedules(
-            &tables,
-            &preset.schedule_formats,
-            &preset.schedules,
-            Path::new(&out_dir),
-            preset.folder_by_format,
-            preset.zip,
-        )?;
-        let (warn_failures, warn_notices) = extract_warnings(&resp);
-        if !warn_failures.is_empty() || !warn_notices.is_empty() {
-            result.failures.extend(warn_failures);
-            result.notices.extend(warn_notices);
-            result.failed_count = result.failures.len();
-        }
-        Ok(result)
+        run_batch_export_sync(
+            guard,
+            target.as_deref(),
+            &preset,
+            &out_dir,
+            &selected_ids,
+            expected_document,
+            conflict_mode,
+            export_id.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn run_schedules_export(
+    state: State<'_, AppState>,
+    target: Option<String>,
+    preset: ExportPreset,
+    out_dir: String,
+    selected_ids: Vec<i64>,
+    expected_document: Option<ExpectedDocument>,
+    on_conflict: Option<String>,
+    export_id: Option<String>,
+) -> Result<ScheduleExportResult, String> {
+    let conflict_mode = OnConflict::from_param(on_conflict.as_deref());
+    let guard = state.exports.register(export_id.as_deref());
+    tauri::async_runtime::spawn_blocking(move || {
+        run_schedules_export_sync(
+            guard,
+            target.as_deref(),
+            &preset,
+            &out_dir,
+            &selected_ids,
+            expected_document,
+            conflict_mode,
+            export_id.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cancel_export(
+    state: State<'_, AppState>,
+    target: Option<String>,
+    export_id: String,
+) -> Result<bool, String> {
+    let registry = Arc::clone(&state.exports);
+    tauri::async_runtime::spawn_blocking(move || {
+        cancel_export_sync(&registry, target.as_deref(), &export_id)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -313,6 +826,7 @@ pub fn run_gui(initial_target: Option<String>) {
             initial_target: Mutex::new(initial_target),
             watcher: Mutex::new(None),
             watched_dirs: Mutex::new(HashSet::new()),
+            exports: Arc::new(ExportRegistry::new()),
         })
         .setup(|app| {
             let (w, dirs) = start_preset_watcher(app.handle());
@@ -334,8 +848,10 @@ pub fn run_gui(initial_target: Option<String>) {
             save_preset,
             import_preset_file,
             export_preset_file,
+            check_export_conflicts,
             run_batch_export,
             run_schedules_export,
+            cancel_export,
             default_out_dir,
             open_folder,
             get_app_version,
@@ -345,4 +861,68 @@ pub fn run_gui(initial_target: Option<String>) {
         ])
         .run(tauri::generate_context!())
         .expect("error while running bimplot Tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static LIB_TEST_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bimplot_lib_{}_{}_{}",
+            label,
+            std::process::id(),
+            LIB_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn skip_conflict_rpc_checks_tokens_dir_emptiness_and_zip() {
+        let dir = temp_dir("skip_rpc");
+        let dir_str = dir.to_string_lossy().to_string();
+
+        // Missing folder, no zip -> skip
+        assert!(should_skip_conflict_rpc(&dir_str, false));
+        assert!(should_skip_conflict_rpc(&dir_str, true));
+
+        // Token in out_dir -> never skip
+        assert!(out_dir_has_token(r"D:\OUT\{Date}"));
+        assert!(!out_dir_has_token(r"D:\OUT\2026-12-25"));
+        assert!(!should_skip_conflict_rpc(r"D:\OUT\{Date}", false));
+
+        // Empty folder -> skip unless zip exists and make_zip is true
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(should_skip_conflict_rpc(&dir_str, false));
+        let zp = sibling_zip_path(&dir);
+        std::fs::write(&zp, b"zip").unwrap();
+        assert!(should_skip_conflict_rpc(&dir_str, false));
+        assert!(!should_skip_conflict_rpc(&dir_str, true));
+        let _ = std::fs::remove_file(&zp);
+
+        // Non-empty folder -> never skip
+        std::fs::write(dir.join("existing.pdf"), b"pdf").unwrap();
+        assert!(!should_skip_conflict_rpc(&dir_str, false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_registry_cleans_up_on_drop() {
+        let reg = Arc::new(ExportRegistry::new());
+        assert_eq!(reg.active_count(), 0);
+        {
+            let guard = reg.register(Some("exp-1"));
+            assert_eq!(reg.active_count(), 1);
+            assert!(!guard.is_cancelled());
+            let (found, _, _) = reg.cancel_local("exp-1");
+            assert!(found);
+            assert!(guard.is_cancelled());
+        }
+        assert_eq!(reg.active_count(), 0);
+    }
 }

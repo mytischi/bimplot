@@ -102,15 +102,19 @@ bimplot export --target pid:12345 --profile issue-pd --out D:\BIM\OUT\2026-12-16
 # Execute full export or specific Revit ElementIds
 bimplot export --target pid:12345 --profile D:\Project\.bimplot\presets\custom.yaml --ids 869612,779980 --out D:\BIM\OUT\2026-12-16 --json
 
+# Keep existing files in the output folder by adding _2, _3... suffixes to new files
+bimplot export --target pid:12345 --profile issue-pd --out D:\BIM\OUT\2026-12-16 --on-conflict rename --json
+
 # Export Revit schedules directly to native XLSX / CSV / TXT / MD (pure Rust, zero Excel)
 bimplot export --target pid:12345 --profile schedules.yaml --out D:\BIM\OUT\schedules --json
 ```
 
 ### Exit codes, failures and filenames
 
-- **Exit codes**: `0` on full success or `--plan` dry run; `1` on errors, when `--ids` matches nothing, or when any item fails (`failed_count > 0`).
-- **Failures and notices**: in text mode, failures and notices print to `stderr`. With `--json`, `stdout` receives one JSON document with `ok` (`false` when `failed_count > 0`), `failed_count`, `failures` (`[{"format","message"}]`), and `notices` (`string[]`).
-- **Automatic `_2` suffixes**: colliding filenames within one run (including schedules whose sanitized names match case-insensitively) get automatic `_2`, `_3`, ... suffixes instead of overwriting earlier files.
+- **Exit codes**: `0` on full success, `--plan` dry run, or a cancelled export with no real failures; `1` on errors, when `--ids` matches nothing, or when any item fails (`failed_count > 0`).
+- **Failures and notices**: in text mode, failures and notices print to `stderr` (including a notice with the count when existing files were replaced). With `--json`, `stdout` receives one JSON document with `ok` (`false` when `failed_count > 0`), `cancelled` (`boolean`), `failed_count`, `failures` (`[{"format","message"}]`), and `notices` (`string[]`).
+- **Existing files (`--on-conflict`)**: accepts `replace` (default, overwrites existing files) or `rename` (keeps existing files and adds `_2`, `_3`, ... suffixes to new files, including `schedules.xlsx` and ZIP archives). With `--plan`, nothing is written. For sheets and views, `--on-conflict rename` requires a bridge advertising the `on_conflict` capability; older bridges fail fast with an update message instead of overwriting files.
+- **Automatic `_2` suffixes**: colliding filenames within one run (including schedules whose sanitized names match case-insensitively) always get automatic `_2`, `_3`, ... suffixes instead of overwriting earlier files.
 - **Relative `--out`**: relative output paths are resolved against the caller's current directory before being sent to Revit.
 
 ## 4. Self-Update
