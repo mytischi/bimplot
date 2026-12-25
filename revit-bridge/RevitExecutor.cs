@@ -7,25 +7,13 @@ using Autodesk.Revit.UI.Events;
 
 namespace Bimplot.RevitBridge
 {
-    internal sealed class ExecutionOutcome
-    {
-        public bool Ok { get; set; }
-        public Dictionary<string, object> Result { get; set; }
-        public string ErrorCode { get; set; }
-        public string ErrorMessage { get; set; }
-        public string ErrorHint { get; set; }
-        public bool Retryable { get; set; }
-        public List<Dictionary<string, object>> Warnings { get; set; } = new List<Dictionary<string, object>>();
-    }
-
     internal sealed class RevitExecutor : IExternalEventHandler
     {
         private sealed class WorkItem
         {
             public Func<UIApplication, List<Dictionary<string, object>>, Dictionary<string, object>> Action;
-            public TaskCompletionSource<ExecutionOutcome> Completion;
+            public WorkItemGate<ExecutionOutcome> Gate = new WorkItemGate<ExecutionOutcome>();
             public bool SuppressDialogs;
-            public volatile bool Cancelled;
         }
 
         private readonly InstanceRegistry _registry;
@@ -40,9 +28,13 @@ namespace Bimplot.RevitBridge
 
         public async Task<ExecutionOutcome> ExecuteAsync(
             Func<UIApplication, List<Dictionary<string, object>>, Dictionary<string, object>> action,
-            int timeoutMs = 15000,
-            bool suppressDialogs = true)
+            int startTimeoutMs = 60000,
+            bool suppressDialogs = true,
+            ExportCancellationHandle cancellation = null)
         {
+            if (cancellation != null && cancellation.IsCancelled)
+                return ExecutionOutcome.Cancelled();
+
             if (_externalEvent == null)
             {
                 return new ExecutionOutcome
@@ -57,44 +49,37 @@ namespace Bimplot.RevitBridge
             var item = new WorkItem
             {
                 Action = action,
-                Completion = new TaskCompletionSource<ExecutionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously),
                 SuppressDialogs = suppressDialogs
             };
+            cancellation?.AttachGate(item.Gate, ExecutionOutcome.Cancelled);
+            if (item.Gate.Status == WorkItemStatus.Cancelled)
+                return await item.Gate.CompletionTask.ConfigureAwait(false);
+
             _queue.Enqueue(item);
             var status = _externalEvent.Raise();
             if (status != ExternalEventRequest.Accepted && status != ExternalEventRequest.Pending)
             {
-                item.Cancelled = true;
-                return new ExecutionOutcome
+                if (item.Gate.TryCancel())
                 {
-                    Ok = false,
-                    ErrorCode = "REVIT_BUSY",
-                    ErrorMessage = "ExternalEvent.Raise() returned " + status,
-                    Retryable = true
-                };
+                    return new ExecutionOutcome
+                    {
+                        Ok = false,
+                        ErrorCode = "REVIT_BUSY",
+                        ErrorMessage = "ExternalEvent.Raise() returned " + status,
+                        Retryable = true
+                    };
+                }
+                return await item.Gate.CompletionTask.ConfigureAwait(false);
             }
 
-            var done = await Task.WhenAny(item.Completion.Task, Task.Delay(timeoutMs)).ConfigureAwait(false);
-            if (done != item.Completion.Task)
-            {
-                item.Cancelled = true;
-                return new ExecutionOutcome
-                {
-                    Ok = false,
-                    ErrorCode = "REVIT_UI_TIMEOUT",
-                    ErrorMessage = $"Revit UI thread did not respond within {timeoutMs} ms.",
-                    Retryable = true
-                };
-            }
-
-            return await item.Completion.Task.ConfigureAwait(false);
+            return await item.Gate.WaitAsync(startTimeoutMs, ExecutionOutcome.StartTimeout).ConfigureAwait(false);
         }
 
         public void Execute(UIApplication app)
         {
             while (_queue.TryDequeue(out var item))
             {
-                if (item.Cancelled) continue;
+                if (!item.Gate.TryBegin()) continue;
                 var warnings = new List<Dictionary<string, object>>();
                 lock (_dialogLock)
                 {
@@ -104,17 +89,28 @@ namespace Bimplot.RevitBridge
                 try
                 {
                     var result = item.Action(app, warnings);
-                    item.Completion.TrySetResult(new ExecutionOutcome
+                    item.Gate.TryComplete(new ExecutionOutcome
                     {
                         Ok = true,
                         Result = result,
                         Warnings = warnings
                     });
                 }
+                catch (BridgeErrorException bex)
+                {
+                    item.Gate.TryComplete(new ExecutionOutcome
+                    {
+                        Ok = false,
+                        ErrorCode = bex.Code,
+                        ErrorMessage = bex.Message,
+                        Retryable = bex.Retryable,
+                        Warnings = warnings
+                    });
+                }
                 catch (Exception ex)
                 {
                     _registry.Log("ERR Execute: " + ex);
-                    item.Completion.TrySetResult(new ExecutionOutcome
+                    item.Gate.TryComplete(new ExecutionOutcome
                     {
                         Ok = false,
                         ErrorCode = "REVIT_API_ERROR",

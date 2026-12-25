@@ -5,9 +5,13 @@ import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialo
 import type {
   BatchExportResult,
   CatalogResponse,
+  ConflictPolicy,
+  ExpectedDocument,
+  ExportConflictsResult,
   ExportPreset,
   LiveTarget,
   ScheduleExportResult,
+  ScheduleItemRef,
   UpdateCheckStatus,
   UpdateInstallResult,
 } from "./types";
@@ -70,7 +74,6 @@ export function makeDefaultPreset(): ExportPreset {
       export_2d_elements: true,
       ifc_common_psets: true,
       include_site_elevation: true,
-      store_ifc_guid: false,
       revit_psets: false,
       base_quantities: false,
     },
@@ -132,6 +135,7 @@ export async function listTargets(): Promise<LiveTarget[]> {
         live_initialized: true,
         live_active_document: BROWSER_MOCK_CATALOG.document,
         source_bridge: "bimplot",
+        capabilities: ["on_conflict", "cancel_export"],
       },
     ];
   }
@@ -176,21 +180,163 @@ export async function openOutputFolder(path: string): Promise<void> {
   return invoke<void>("open_folder", { path });
 }
 
+const demoActiveExports = new Map<string, { cancel: () => void }>();
+
+function runDemoExport(
+  total: number,
+  outDir: string,
+  exportId: string
+): Promise<{
+  out_dir: string;
+  planned_count: number;
+  exported_count: number;
+  failed_count: number;
+  failures: [];
+  notices: [];
+  cancelled: boolean;
+  duration_ms: number;
+}> {
+  const planned = Math.max(1, total);
+  const steps = 10;
+  const stepMs = 300;
+  const startedAt = performance.now();
+
+  return new Promise((resolve) => {
+    let step = 0;
+    let settled = false;
+    let cancelling = false;
+    let finishTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (cancelled: boolean, exportedCount: number) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(interval);
+      if (finishTimer !== null) clearTimeout(finishTimer);
+      demoActiveExports.delete(exportId);
+      resolve({
+        out_dir: outDir,
+        planned_count: planned,
+        exported_count: exportedCount,
+        failed_count: 0,
+        failures: [],
+        notices: [],
+        cancelled,
+        duration_ms: Math.round(performance.now() - startedAt),
+      });
+    };
+
+    const interval = setInterval(() => {
+      if (cancelling || settled) return;
+      step += 1;
+      if (step >= steps) {
+        finish(false, planned);
+      }
+    }, stepMs);
+
+    demoActiveExports.set(exportId, {
+      cancel: () => {
+        if (cancelling || settled) return;
+        cancelling = true;
+        clearInterval(interval);
+        const written = Math.min(planned, Math.max(1, Math.round((planned * step) / steps)));
+        finishTimer = setTimeout(() => finish(true, written), 350);
+      },
+    });
+  });
+}
+
+export async function checkExportConflicts(params: {
+  target: string | null;
+  preset: ExportPreset;
+  outDir: string;
+  selectedIds: number[];
+  expectedDocument: ExpectedDocument | null;
+  exportId: string;
+  scheduleItems: ScheduleItemRef[];
+}): Promise<ExportConflictsResult> {
+  if (!isTauri()) {
+    const cleanDir = (params.outDir || "D:\\Projects\\Demo\\OUT\\2026-12-15").replace(/[\\/]+$/, "");
+    const existing =
+      params.preset.scope === "schedules"
+        ? [
+            `${cleanDir}\\XLSX\\schedules.xlsx`,
+            `${cleanDir}\\CSV\\Экспликация_помещений.csv`,
+          ]
+        : [
+            `${cleanDir}\\PDF\\A-101_План_1-го_этажа.pdf`,
+            `${cleanDir}\\PDF\\A-102_План_типового_этажа.pdf`,
+          ];
+    const fmtCount =
+      params.preset.scope === "schedules"
+        ? Math.max(1, params.preset.schedule_formats.length)
+        : Math.max(1, params.preset.formats.length);
+    const plannedCount = Math.max(existing.length, params.selectedIds.length * fmtCount);
+
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        demoActiveExports.delete(params.exportId);
+        resolve();
+      }, 120);
+      demoActiveExports.set(params.exportId, {
+        cancel: () => {
+          clearTimeout(timer);
+          demoActiveExports.delete(params.exportId);
+          resolve();
+        },
+      });
+    });
+
+    return {
+      existing,
+      planned_count: plannedCount,
+      can_rename: true,
+    };
+  }
+  return invoke<ExportConflictsResult>("check_export_conflicts", {
+    target: params.target,
+    preset: params.preset,
+    outDir: params.outDir,
+    selectedIds: params.selectedIds,
+    expectedDocument: params.expectedDocument,
+    exportId: params.exportId,
+    scheduleItems: params.scheduleItems,
+  });
+}
+
+export async function cancelExport(
+  target: string | null,
+  exportId: string
+): Promise<boolean> {
+  if (!isTauri()) {
+    const active = demoActiveExports.get(exportId);
+    if (!active) return false;
+    active.cancel();
+    return true;
+  }
+  return invoke<boolean>("cancel_export", { target, exportId });
+}
+
 export async function runBatchExport(
   target: string | null,
   preset: ExportPreset,
   outDir: string,
-  selectedIds: number[]
+  selectedIds: number[],
+  expectedDocument: ExpectedDocument | null,
+  onConflict: ConflictPolicy,
+  exportId: string
 ): Promise<BatchExportResult> {
   if (!isTauri()) {
-    await new Promise((r) => setTimeout(r, 500));
-    return { out_dir: outDir, exported_count: selectedIds.length * Math.max(1, preset.formats.length), duration_ms: 510 };
+    const total = selectedIds.length * Math.max(1, preset.formats.length);
+    return runDemoExport(total, outDir, exportId);
   }
   return invoke<BatchExportResult>("run_batch_export", {
     target,
     preset,
     outDir,
     selectedIds,
+    expectedDocument,
+    onConflict,
+    exportId,
   });
 }
 
@@ -198,17 +344,27 @@ export async function runSchedulesExport(
   target: string | null,
   preset: ExportPreset,
   outDir: string,
-  selectedIds: number[]
+  selectedIds: number[],
+  expectedDocument: ExpectedDocument | null,
+  onConflict: ConflictPolicy,
+  exportId: string
 ): Promise<ScheduleExportResult> {
   if (!isTauri()) {
-    await new Promise((r) => setTimeout(r, 400));
-    return { out_dir: outDir, exported_count: preset.schedule_formats.length, files: [] };
+    const total = selectedIds.length * Math.max(1, preset.schedule_formats.length);
+    const res = await runDemoExport(total, outDir, exportId);
+    return {
+      ...res,
+      files: [],
+    };
   }
   return invoke<ScheduleExportResult>("run_schedules_export", {
     target,
     preset,
     outDir,
     selectedIds,
+    expectedDocument,
+    onConflict,
+    exportId,
   });
 }
 

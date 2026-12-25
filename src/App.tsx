@@ -21,6 +21,8 @@ import {
   X,
 } from "lucide-react";
 import {
+  cancelExport,
+  checkExportConflicts,
   checkUpdate,
   exportPresetFile,
   getAppVersion,
@@ -47,54 +49,44 @@ import {
   windowMinimize,
   windowStartDragging,
 } from "./api";
+import {
+  CANCEL_GUARD_MS,
+  chooseOnConflict,
+  classifyExportOutcome,
+  documentKey,
+  getCancelButtonState,
+  isDocumentChangedError,
+  resolveSelectionAfterRefresh,
+} from "./exportOutcome";
+import {
+  renderItemStem,
+  resolveFileNames,
+  resolveScheduleNames,
+  sanitizeScheduleName,
+  type NamingContext,
+  type NamingItem,
+} from "./filenames";
 import { t } from "./i18n";
 import type {
   CatalogResponse,
+  ConflictPolicy,
+  ExpectedDocument,
+  ExportConflictsResult,
+  ExportFailure,
   ExportPreset,
   Lang,
   LiveTarget,
+  ScheduleItemRef,
   ScopeKind,
   SettingsTab,
   Theme,
 } from "./types";
 
-const TRANSLIT_MAP: Record<string, string> = {
-  а: "a", б: "b", в: "v", г: "g", д: "d", е: "e", ё: "yo", ж: "zh", з: "z",
-  и: "i", й: "y", к: "k", л: "l", м: "m", н: "n", о: "o", п: "p", р: "r",
-  с: "s", т: "t", у: "u", ф: "f", х: "kh", ц: "ts", ч: "ch", ш: "sh",
-  щ: "shch", ъ: "", ы: "y", ь: "", э: "e", ю: "yu", я: "ya",
-};
-
-function translit(input: string): string {
-  let out = "";
-  for (const ch of input) {
-    const low = ch.toLowerCase();
-    const mapped = TRANSLIT_MAP[low];
-    if (mapped === undefined) {
-      out += ch;
-    } else if (ch !== low && mapped.length > 0) {
-      out += mapped[0].toUpperCase() + mapped.slice(1);
-    } else {
-      out += mapped;
-    }
+function createExportId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
   }
-  return out;
-}
-
-function sanitizeFilename(raw: string): string {
-  return raw
-    .replace(/[\\/:*?"<>|]+/g, "_")
-    .replace(/\s+/g, "_")
-    .replace(/_+/g, "_")
-    .replace(/^[._]+|[._]+$/g, "");
-}
-
-function todayYmd(): string {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+  return `exp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function basename(path: string): string {
@@ -118,12 +110,24 @@ function serializeForDirtyCheck(p: ExportPreset): string {
 
 interface RowEntry {
   id: number;
+  kind: "sheet" | "view" | "schedule";
   code: string;
   name: string;
   paper: string;
   section: string;
   revision: string;
+  link: string;
 }
+
+interface NoticeState {
+  kind: "ok" | "err" | "neutral";
+  text: string;
+  openPath?: string;
+  failures?: ExportFailure[];
+  notices?: string[];
+}
+
+type ExportPhase = "idle" | "checking" | "confirming" | "running";
 
 export default function App() {
   const [lang, setLang] = useState<Lang>(() =>
@@ -150,6 +154,7 @@ export default function App() {
   const [search, setSearch] = useState<string>("");
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const lastClickedIdx = useRef<number | null>(null);
+  const prevDocKeyRef = useRef<string | null>(null);
 
   // UI chrome state
   const [langMenuOpen, setLangMenuOpen] = useState(false);
@@ -162,9 +167,32 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("pdf");
 
   // Execution / feedback state
-  const [exporting, setExporting] = useState(false);
-  const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string; openPath?: string } | null>(null);
+  const [exportPhase, setExportPhase] = useState<ExportPhase>("idle");
+  const [stopping, setStopping] = useState(false);
+  const [conflictPrompt, setConflictPrompt] = useState<ExportConflictsResult | null>(null);
+  const [notice, setNotice] = useState<NoticeState | null>(null);
+  const [reportExpanded, setReportExpanded] = useState(false);
   const [saveFlash, setSaveFlash] = useState(false);
+
+  const exportPhaseRef = useRef<ExportPhase>("idle");
+  const exportIdRef = useRef<string | null>(null);
+  const exportStartedAtRef = useRef<number>(0);
+  const cancelRequestedRef = useRef<boolean>(false);
+  const conflictResolverRef = useRef<((choice: ConflictPolicy | "cancel") => void) | null>(null);
+  const exportBtnRef = useRef<HTMLButtonElement | null>(null);
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const modalRenameBtnRef = useRef<HTMLButtonElement | null>(null);
+  const modalCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const langRef = useRef<Lang>(lang);
+  langRef.current = lang;
+
+  const setExportPhaseSync = (next: ExportPhase) => {
+    exportPhaseRef.current = next;
+    setExportPhase(next);
+  };
+
+  const exportBusy = exportPhase !== "idle";
+  const exportActive = exportPhase === "checking" || exportPhase === "running";
 
   // Self-update state
   const [appVersion, setAppVersion] = useState<string>("0.1.2");
@@ -217,6 +245,64 @@ export default function App() {
     };
   }, []);
 
+  const resolveConflictPrompt = useCallback((choice: ConflictPolicy | "cancel") => {
+    const resolver = conflictResolverRef.current;
+    conflictResolverRef.current = null;
+    setConflictPrompt(null);
+    if (resolver) resolver(choice);
+    requestAnimationFrame(() => {
+      exportBtnRef.current?.focus();
+    });
+  }, []);
+
+  // Conflict dialog accessibility: initial focus, Escape, and focus trap
+  useEffect(() => {
+    if (!conflictPrompt) return;
+    const initialBtn = conflictPrompt.can_rename
+      ? modalRenameBtnRef.current
+      : modalCancelBtnRef.current;
+    initialBtn?.focus();
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        resolveConflictPrompt("cancel");
+        return;
+      }
+      if (e.key === "Tab") {
+        const container = modalRef.current;
+        if (!container) return;
+        const focusables = Array.from(
+          container.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        );
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || !container.contains(active) || active === first) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!active || !container.contains(active) || active === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [conflictPrompt, resolveConflictPrompt]);
+
   const refreshPresets = useCallback(async (docPath?: string | null, selectFirstIfEmpty = false) => {
     try {
       const list = await getPresets(docPath);
@@ -233,7 +319,11 @@ export default function App() {
   }, []);
 
   const refreshConnection = useCallback(
-    async (explicitTarget?: string | null, includeLinksOverride?: boolean) => {
+    async (
+      explicitTarget?: string | null,
+      includeLinksOverride?: boolean,
+      options?: { clearSelection?: boolean }
+    ) => {
       setLoadingCatalog(true);
       setConnError(null);
       try {
@@ -243,6 +333,9 @@ export default function App() {
           setCatalog(null);
           setActiveTarget(null);
           setConnError(null);
+          prevDocKeyRef.current = null;
+          setSelectedIds(new Set());
+          lastClickedIdx.current = null;
           return;
         }
         let chosen = explicitTarget ?? activeTarget;
@@ -255,15 +348,30 @@ export default function App() {
         const cat = await getCatalog(chosen, incLinks);
         setCatalog(cat);
 
-        // Select all sheets/views/schedules of active scope by default on fresh doc load
-        setSelectedIds((prev) => {
-          if (prev.size > 0) return prev;
-          const init = new Set<number>();
-          for (const s of cat.sheets || []) init.add(s.id);
-          for (const v of cat.views || []) init.add(v.id);
-          for (const sc of cat.schedules || []) init.add(sc.id);
-          return init;
-        });
+        const prevKey = prevDocKeyRef.current;
+        const nextKey = documentKey(cat);
+        prevDocKeyRef.current = nextKey;
+
+        const allCatalogIds: number[] = [];
+        for (const s of cat.sheets || []) allCatalogIds.push(s.id);
+        for (const v of cat.views || []) allCatalogIds.push(v.id);
+        for (const sc of cat.schedules || []) allCatalogIds.push(sc.id);
+
+        const clearSelection = Boolean(options?.clearSelection);
+        const docChanged = prevKey !== null && nextKey !== null && prevKey !== nextKey;
+        if (clearSelection || docChanged) {
+          lastClickedIdx.current = null;
+        }
+
+        setSelectedIds((prev) =>
+          resolveSelectionAfterRefresh({
+            prevDocKey: prevKey,
+            nextDocKey: nextKey,
+            prevSelected: prev,
+            allCatalogIds,
+            clearSelection,
+          })
+        );
 
         setOutDir((prev) => prev || "");
         const defOut = await getDefaultOutDir(cat.path);
@@ -324,30 +432,36 @@ export default function App() {
     if (preset.scope === "sheets") {
       return (catalog.sheets || []).map((s) => ({
         id: s.id,
+        kind: "sheet",
         code: s.number || "",
         name: s.name || "",
         paper: s.paper || "auto",
         section: s.section || "",
         revision: s.revision || s.current_revision || "",
+        link: s.link || (s.is_linked ? s.source_doc || "" : ""),
       }));
     }
     if (preset.scope === "views") {
       return (catalog.views || []).map((v) => ({
         id: v.id,
+        kind: "view",
         code: v.view_type || v.type || "",
         name: v.name || "",
         paper: v.scale ? `1:${v.scale}` : "",
         section: "",
         revision: "",
+        link: v.link || (v.is_linked ? v.source_doc || "" : ""),
       }));
     }
     return (catalog.schedules || []).map((sc) => ({
       id: sc.id,
+      kind: "schedule",
       code: sc.category || (sc.rows ? `${sc.rows}` : ""),
       name: sc.name || "",
       paper: sc.rows ? `${sc.rows}` : "",
       section: "",
       revision: "",
+      link: sc.link || (sc.is_linked ? sc.source_doc || "" : ""),
     }));
   }, [catalog, preset.scope]);
 
@@ -362,67 +476,138 @@ export default function App() {
     );
   }, [allScopeRows, search]);
 
-  const primaryExt = useMemo(() => {
+  const { primaryExt, primaryFmtLabel } = useMemo(() => {
     if (preset.scope === "schedules") {
       const first = preset.schedule_formats[0];
-      return first ? `.${first.toLowerCase()}` : "";
+      if (!first) return { primaryExt: "", primaryFmtLabel: "" };
+      const low = first.toLowerCase();
+      return { primaryExt: `.${low}`, primaryFmtLabel: low.toUpperCase() };
     }
     const first = preset.formats[0];
-    if (!first) return "";
+    if (!first) return { primaryExt: "", primaryFmtLabel: "" };
     if (first === "png" || first === "jpg" || first === "tiff") {
-      return `.${preset.images.format}`;
+      const ext = preset.images.format === "tiff" ? "tif" : preset.images.format;
+      return { primaryExt: `.${ext}`, primaryFmtLabel: ext.toUpperCase() };
     }
-    return `.${first.toLowerCase()}`;
+    const low = first.toLowerCase();
+    return { primaryExt: `.${low}`, primaryFmtLabel: low.toUpperCase() };
   }, [preset.scope, preset.formats, preset.schedule_formats, preset.images.format]);
 
-  const filenamePreview = useCallback(
-    (row: RowEntry): string => {
-      if (preset.scope === "schedules") {
-        let base = row.name;
-        if (preset.naming.transliterate) base = translit(base);
-        const clean = sanitizeFilename(base) || "schedule";
-        if (preset.schedule_formats.includes("xlsx") && preset.schedules.single_workbook && primaryExt === ".xlsx") {
-          return "schedules.xlsx";
-        }
-        return `${clean}${primaryExt}`;
-      }
+  const namingContext = useMemo<NamingContext>(() => {
+    const ctx: NamingContext = {
+      format: primaryFmtLabel || undefined,
+      document: catalog?.document,
+    };
+    if (catalog?.project_info) {
+      ctx.projectNumber = catalog.project_info.project_number ?? "";
+      ctx.projectName = catalog.project_info.project_name ?? "";
+    }
+    return ctx;
+  }, [catalog?.document, catalog?.project_info, primaryFmtLabel]);
 
-      const tpl = preset.naming.template || "{Number}_{Name}";
-      let rendered = tpl
-        .replaceAll("{Date}", todayYmd())
-        .replaceAll("{Section}", row.section || "GEN")
-        .replaceAll("{Number}", row.code || String(row.id))
-        .replaceAll("{Name}", row.name || "")
-        .replaceAll("{Rev}", row.revision || "00");
-      if (preset.naming.transliterate) rendered = translit(rendered);
-      const clean = sanitizeFilename(rendered) || `item_${row.id}`;
-      return `${clean}${primaryExt}`;
-    },
-    [preset.scope, preset.naming, preset.schedule_formats, preset.schedules.single_workbook, primaryExt]
-  );
-
-  // Collision check among selected rows of current scope
-  const { selectedScopeIds, collisions } = useMemo(() => {
-    const sel: number[] = [];
-    const seen = new Map<string, number>();
-    const dup = new Set<string>();
-    const skipSingleXlsx =
-      preset.scope === "schedules" &&
-      preset.schedules.single_workbook &&
-      primaryExt === ".xlsx";
+  // Exact filename previews & auto-renaming counts matching exporter rules
+  const { selectedScopeIds, previewByRowKey, renamedRowKeys, renamedCount } = useMemo(() => {
+    const rowKey = (r: RowEntry) => `${r.link}\0${r.id}`;
+    const selectedRows: RowEntry[] = [];
+    const selIds: number[] = [];
 
     for (const r of allScopeRows) {
-      if (!selectedIds.has(r.id)) continue;
-      sel.push(r.id);
-      if (!skipSingleXlsx) {
-        const fn = filenamePreview(r).toLowerCase();
-        const prev = seen.get(fn) ?? 0;
-        seen.set(fn, prev + 1);
-        if (prev >= 1) dup.add(fn);
+      if (selectedIds.has(r.id)) {
+        selectedRows.push(r);
+        selIds.push(r.id);
       }
     }
-    return { selectedScopeIds: sel, collisions: dup };
-  }, [allScopeRows, selectedIds, filenamePreview, preset.scope, preset.schedules.single_workbook, primaryExt]);
+
+    const previewMap = new Map<string, string>();
+    const renamedKeys = new Set<string>();
+
+    if (preset.scope === "schedules") {
+      const singleXlsx = preset.schedules.single_workbook && primaryExt === ".xlsx";
+      if (singleXlsx) {
+        for (const r of allScopeRows) {
+          previewMap.set(rowKey(r), "schedules.xlsx");
+        }
+        return {
+          selectedScopeIds: selIds,
+          previewByRowKey: previewMap,
+          renamedRowKeys: renamedKeys,
+          renamedCount: 0,
+        };
+      }
+
+      const resolved = resolveScheduleNames(selectedRows);
+      for (let i = 0; i < selectedRows.length; i++) {
+        const rk = rowKey(selectedRows[i]);
+        previewMap.set(rk, `${resolved.names[i]}${primaryExt}`);
+        if (resolved.renamedIndices.has(i)) renamedKeys.add(rk);
+      }
+      for (const r of allScopeRows) {
+        const rk = rowKey(r);
+        if (!previewMap.has(rk)) {
+          previewMap.set(rk, `${sanitizeScheduleName(r.name)}${primaryExt}`);
+        }
+      }
+      return {
+        selectedScopeIds: selIds,
+        previewByRowKey: previewMap,
+        renamedRowKeys: renamedKeys,
+        renamedCount: resolved.renamedCount,
+      };
+    }
+
+    const toNamingItem = (r: RowEntry): NamingItem => ({
+      id: r.id,
+      kind: r.kind === "sheet" ? "sheet" : "view",
+      number: r.kind === "sheet" ? r.code : undefined,
+      name: r.name,
+      section: r.section,
+      rev: r.revision,
+      paper: r.kind === "sheet" ? (r.paper === "auto" ? "Auto" : r.paper) : undefined,
+      link: r.link || undefined,
+    });
+
+    const tpl = preset.naming.template;
+    const resolved = resolveFileNames(
+      selectedRows.map(toNamingItem),
+      tpl,
+      preset.naming.transliterate,
+      namingContext
+    );
+
+    for (let i = 0; i < selectedRows.length; i++) {
+      const rk = rowKey(selectedRows[i]);
+      previewMap.set(rk, `${resolved.names[i]}${primaryExt}`);
+      if (resolved.renamedIndices.has(i)) renamedKeys.add(rk);
+    }
+    for (const r of allScopeRows) {
+      const rk = rowKey(r);
+      if (!previewMap.has(rk)) {
+        const stem = renderItemStem(
+          toNamingItem(r),
+          tpl,
+          preset.naming.transliterate,
+          namingContext
+        );
+        previewMap.set(rk, `${stem}${primaryExt}`);
+      }
+    }
+
+    return {
+      selectedScopeIds: selIds,
+      previewByRowKey: previewMap,
+      renamedRowKeys: renamedKeys,
+      renamedCount: resolved.renamedCount,
+    };
+  }, [
+    allScopeRows,
+    selectedIds,
+    preset.scope,
+    preset.schedules.single_workbook,
+    preset.naming.template,
+    preset.naming.transliterate,
+    primaryExt,
+    namingContext,
+  ]);
 
   const allFilteredSelected =
     filteredRows.length > 0 && filteredRows.every((r) => selectedIds.has(r.id));
@@ -466,6 +651,7 @@ export default function App() {
   const updatePreset = (fn: (p: ExportPreset) => ExportPreset) => {
     setPreset((prev) => fn(prev));
     setNotice(null);
+    setReportExpanded(false);
   };
 
   const toggleGraphicFormat = (fmt: string) => {
@@ -494,6 +680,7 @@ export default function App() {
   };
 
   const handleSelectScope = (scope: ScopeKind) => {
+    if (exportBusy) return;
     updatePreset((p) => ({ ...p, scope }));
     lastClickedIdx.current = null;
     if (drawerOpen) {
@@ -617,42 +804,240 @@ export default function App() {
     preset.scope === "schedules" ? preset.schedule_formats : preset.formats;
 
   const canExport =
-    !exporting &&
+    !exportBusy &&
     Boolean(catalog) &&
     selectedScopeIds.length > 0 &&
-    activeFormats.length > 0 &&
-    collisions.size === 0;
+    activeFormats.length > 0;
+
+  const activeTargetObj = useMemo(
+    () => targets.find((x) => `pid:${x.meta.pid}` === activeTarget) ?? targets[0] ?? null,
+    [targets, activeTarget]
+  );
+
+  const cancelBtnState = useMemo(
+    () =>
+      getCancelButtonState({
+        scope: preset.scope,
+        capabilities: activeTargetObj?.capabilities,
+        stopping,
+        elapsedMs: CANCEL_GUARD_MS,
+      }),
+    [preset.scope, activeTargetObj?.capabilities, stopping]
+  );
+
+  const handleCancelClick = () => {
+    if (exportPhaseRef.current !== "checking" && exportPhaseRef.current !== "running") return;
+    const elapsedMs = Date.now() - exportStartedAtRef.current;
+    const state = getCancelButtonState({
+      scope: preset.scope,
+      capabilities: activeTargetObj?.capabilities,
+      stopping,
+      elapsedMs,
+    });
+    if (!state.canClick) return;
+    cancelRequestedRef.current = true;
+    setStopping(true);
+    const id = exportIdRef.current;
+    if (id) {
+      void cancelExport(activeTarget, id).catch(() => {
+        // Ignore pipe errors on cancel; the running export call will settle normally.
+      });
+    }
+  };
 
   const handleExport = async () => {
-    if (!canExport) return;
-    setExporting(true);
+    if (!canExport || exportPhaseRef.current !== "idle") return;
+    setTargetMenuOpen(false);
+    setPresetMenuOpen(false);
+    setNewPresetRowOpen(false);
+
+    const exportId = createExportId();
+    exportIdRef.current = exportId;
+    cancelRequestedRef.current = false;
+    exportStartedAtRef.current = Date.now();
+    setStopping(false);
+    setExportPhaseSync("checking");
     setNotice(null);
-    const t0 = performance.now();
+    setReportExpanded(false);
+
+    const expectedDoc: ExpectedDocument | null = catalog
+      ? { title: catalog.document || "", path: catalog.path || "" }
+      : null;
+
+    let checkingConflicts = true;
     try {
       const targetDir = outDir || (await getDefaultOutDir(catalog?.path));
       if (!outDir) setOutDir(targetDir);
 
+      if (cancelRequestedRef.current) {
+        setNotice({
+          kind: "neutral",
+          text: t(langRef.current, "status.cancelled", { n: 0 }),
+        });
+        return;
+      }
+
+      const scheduleItems: ScheduleItemRef[] =
+        preset.scope === "schedules"
+          ? allScopeRows
+              .filter((r) => selectedIds.has(r.id))
+              .map((r) => ({ id: r.id, name: r.name }))
+          : [];
+
+      const conflicts = await checkExportConflicts({
+        target: activeTarget,
+        preset,
+        outDir: targetDir,
+        selectedIds: selectedScopeIds,
+        expectedDocument: expectedDoc,
+        exportId,
+        scheduleItems,
+      });
+      checkingConflicts = false;
+
+      if (cancelRequestedRef.current || conflicts.cancelled) {
+        setNotice({
+          kind: "neutral",
+          text: t(langRef.current, "status.cancelled", { n: 0 }),
+        });
+        return;
+      }
+
+      let decision = chooseOnConflict({
+        hasConflicts: conflicts.existing.length > 0,
+        canRename: conflicts.can_rename,
+      });
+
+      if (decision === "prompt") {
+        setExportPhaseSync("confirming");
+        const userChoice = await new Promise<ConflictPolicy | "cancel">((resolve) => {
+          conflictResolverRef.current = resolve;
+          setConflictPrompt(conflicts);
+        });
+        conflictResolverRef.current = null;
+        setConflictPrompt(null);
+
+        decision = chooseOnConflict({
+          hasConflicts: true,
+          canRename: conflicts.can_rename,
+          userChoice,
+        });
+
+        if (decision === "cancel" || decision === "prompt") {
+          return;
+        }
+        // Reset the 600 ms guard so a fast click closing the dialog cannot cancel the export.
+        exportStartedAtRef.current = Date.now();
+      }
+
+      if (decision === "cancel") {
+        return;
+      }
+      const onConflict: ConflictPolicy = decision;
+
+      setExportPhaseSync("running");
+      const t0 = performance.now();
+
+      let outcome: ReturnType<typeof classifyExportOutcome>;
+      let sec: string;
+
       if (preset.scope === "schedules") {
-        const res = await runSchedulesExport(activeTarget, preset, targetDir, selectedScopeIds);
-        const sec = ((performance.now() - t0) / 1000).toFixed(1);
+        const res = await runSchedulesExport(
+          activeTarget,
+          preset,
+          targetDir,
+          selectedScopeIds,
+          expectedDoc,
+          onConflict,
+          exportId
+        );
+        sec = ((performance.now() - t0) / 1000).toFixed(1);
+        outcome = classifyExportOutcome(res);
+      } else {
+        const res = await runBatchExport(
+          activeTarget,
+          preset,
+          targetDir,
+          selectedScopeIds,
+          expectedDoc,
+          onConflict,
+          exportId
+        );
+        sec = ((res.duration_ms ?? performance.now() - t0) / 1000).toFixed(1);
+        outcome = classifyExportOutcome(res);
+      }
+
+      const curLang = langRef.current;
+      if (outcome.status === "cancelled") {
+        setNotice({
+          kind: "neutral",
+          text: t(curLang, "status.cancelled", { n: outcome.exportedCount }),
+          openPath: outcome.openPath,
+          failures: outcome.failures,
+          notices: outcome.notices,
+        });
+      } else if (outcome.status === "success") {
         setNotice({
           kind: "ok",
-          text: t(lang, "status.done", { n: res.exported_count, sec }),
-          openPath: res.out_dir,
+          text: t(curLang, "status.done", { n: outcome.exportedCount, sec }),
+          openPath: outcome.openPath,
+          failures: outcome.failures,
+          notices: outcome.notices,
         });
       } else {
-        const res = await runBatchExport(activeTarget, preset, targetDir, selectedScopeIds);
-        const sec = ((res.duration_ms ?? performance.now() - t0) / 1000).toFixed(1);
+        let text: string;
+        if (
+          outcome.exportedCount === 0 &&
+          outcome.failedCount === 0 &&
+          !outcome.firstFailureMessage
+        ) {
+          text = t(curLang, "status.export_zero");
+        } else if (outcome.firstFailureMessage) {
+          text = t(curLang, "status.export_error_msg", {
+            exported: outcome.exportedCount,
+            failed: outcome.failedCount,
+            msg: outcome.firstFailureMessage,
+          });
+        } else {
+          text = t(curLang, "status.export_error", {
+            exported: outcome.exportedCount,
+            failed: outcome.failedCount,
+          });
+        }
         setNotice({
-          kind: "ok",
-          text: t(lang, "status.done", { n: res.exported_count, sec }),
-          openPath: res.out_dir,
+          kind: "err",
+          text,
+          openPath: outcome.openPath,
+          failures: outcome.failures,
+          notices: outcome.notices,
         });
+
+        if (
+          outcome.status === "failure" &&
+          outcome.firstFailureMessage &&
+          isDocumentChangedError(outcome.firstFailureMessage)
+        ) {
+          void refreshConnection(activeTarget, undefined, { clearSelection: true });
+        }
       }
     } catch (err) {
-      setNotice({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+      if (cancelRequestedRef.current && checkingConflicts) {
+        setNotice({
+          kind: "neutral",
+          text: t(langRef.current, "status.cancelled", { n: 0 }),
+        });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      setNotice({ kind: "err", text: msg });
+      if (isDocumentChangedError(msg)) {
+        void refreshConnection(activeTarget, undefined, { clearSelection: true });
+      }
     } finally {
-      setExporting(false);
+      exportIdRef.current = null;
+      cancelRequestedRef.current = false;
+      setStopping(false);
+      setExportPhaseSync("idle");
     }
   };
 
@@ -741,11 +1126,6 @@ export default function App() {
     void windowStartDragging();
   };
 
-  const activeTargetObj = useMemo(
-    () => targets.find((x) => `pid:${x.meta.pid}` === activeTarget) ?? targets[0] ?? null,
-    [targets, activeTarget]
-  );
-
   const docDisplay = catalog?.document
     ? catalog.document
     : activeTargetObj?.live_active_document
@@ -766,11 +1146,17 @@ export default function App() {
   };
 
   const statusLine = useMemo(() => {
+    if (exportActive) {
+      if (stopping) {
+        return { kind: "muted" as const, text: t(lang, "status.stopping") };
+      }
+      if (exportPhase === "checking") {
+        return { kind: "muted" as const, text: t(lang, "status.checking") };
+      }
+      return { kind: "muted" as const, text: t(lang, "action.exporting") };
+    }
     if (notice) return notice;
     if (connError) return { kind: "err" as const, text: connError };
-    if (collisions.size > 0) {
-      return { kind: "err" as const, text: t(lang, "status.collision", { n: collisions.size }) };
-    }
     if (activeFormats.length === 0) {
       return { kind: "err" as const, text: t(lang, "status.choose_fmt") };
     }
@@ -780,11 +1166,35 @@ export default function App() {
         : preset.scope === "views"
         ? "status.selected_views"
         : "status.selected_schedules";
+    const selectedText = t(lang, key, { n: selectedScopeIds.length, total: allScopeRows.length });
+    if (renamedCount > 0) {
+      return {
+        kind: "muted" as const,
+        text: t(lang, "status.renamed_hint", { selected: selectedText, n: renamedCount }),
+      };
+    }
     return {
       kind: "muted" as const,
-      text: t(lang, key, { n: selectedScopeIds.length, total: allScopeRows.length }),
+      text: selectedText,
     };
-  }, [notice, connError, collisions.size, activeFormats.length, lang, preset.scope, selectedScopeIds.length, allScopeRows.length]);
+  }, [
+    exportActive,
+    stopping,
+    exportPhase,
+    notice,
+    connError,
+    activeFormats.length,
+    lang,
+    preset.scope,
+    selectedScopeIds.length,
+    allScopeRows.length,
+    renamedCount,
+  ]);
+
+  const noticeFailures = notice?.failures ?? [];
+  const noticeItems = notice?.notices ?? [];
+  const detailsCount = noticeFailures.length + noticeItems.length;
+  const hasReportDetails = detailsCount > 0;
 
   return (
     <div className={`win ${theme === "light" ? "theme-light" : ""}`}>
@@ -801,6 +1211,7 @@ export default function App() {
               <button
                 type="button"
                 className="doc-btn"
+                disabled={exportBusy}
                 onClick={() => setTargetMenuOpen((o) => !o)}
                 title={docDisplay}
               >
@@ -821,6 +1232,7 @@ export default function App() {
                         className={`dd-item ${activeTarget === key ? "active" : ""}`}
                         onClick={() => {
                           setTargetMenuOpen(false);
+                          prevDocKeyRef.current = null;
                           setSelectedIds(new Set());
                           void refreshConnection(key);
                         }}
@@ -844,6 +1256,7 @@ export default function App() {
           <button
             type="button"
             className="icon-btn"
+            disabled={exportBusy}
             title={t(lang, "title.refresh")}
             onClick={() => void refreshConnection()}
           >
@@ -1040,6 +1453,7 @@ export default function App() {
           <button
             type="button"
             className={`scope-btn ${preset.scope === "sheets" ? "active" : ""}`}
+            disabled={exportBusy}
             onClick={() => handleSelectScope("sheets")}
           >
             {t(lang, "tab.sheets")}
@@ -1048,6 +1462,7 @@ export default function App() {
           <button
             type="button"
             className={`scope-btn ${preset.scope === "views" ? "active" : ""}`}
+            disabled={exportBusy}
             onClick={() => handleSelectScope("views")}
           >
             {t(lang, "tab.views")}
@@ -1056,6 +1471,7 @@ export default function App() {
           <button
             type="button"
             className={`scope-btn ${preset.scope === "schedules" ? "active" : ""}`}
+            disabled={exportBusy}
             onClick={() => handleSelectScope("schedules")}
           >
             {t(lang, "tab.schedules")}
@@ -1079,6 +1495,7 @@ export default function App() {
             <button
               type="button"
               className="preset-btn"
+              disabled={exportBusy}
               onClick={() => setPresetMenuOpen((o) => !o)}
               title={preset.source_path ?? preset.name}
             >
@@ -1221,13 +1638,14 @@ export default function App() {
             <tbody>
               {filteredRows.map((row, idx) => {
                 const checked = selectedIds.has(row.id);
-                const fname = filenamePreview(row);
-                const isDup = checked && collisions.has(fname.toLowerCase());
+                const rk = `${row.link}\0${row.id}`;
+                const fname = previewByRowKey.get(rk) ?? "";
+                const isRenamed = checked && renamedRowKeys.has(rk);
                 const paper = paperCellText(row);
                 return (
                   <tr
-                    key={row.id}
-                    className={`${!checked ? "dim" : ""} ${isDup ? "collision" : ""}`}
+                    key={rk}
+                    className={!checked ? "dim" : ""}
                     onClick={(e) => {
                       if ((e.target as HTMLElement).tagName === "INPUT") return;
                       toggleRow(idx, row.id, e.shiftKey);
@@ -1247,7 +1665,10 @@ export default function App() {
                     {preset.scope === "sheets" && (
                       <td className={`col-paper ${paper.manual ? "manual" : ""}`}>{paper.text}</td>
                     )}
-                    <td className={`col-file ${isDup ? "err" : ""}`} title={fname}>
+                    <td
+                      className={`col-file ${isRenamed ? "renamed" : ""}`}
+                      title={isRenamed ? `${fname} — ${t(lang, "report.renamed_tip")}` : fname}
+                    >
                       {fname}
                     </td>
                   </tr>
@@ -1911,7 +2332,6 @@ export default function App() {
                       ["export_2d_elements", "ifc.grids2d"],
                       ["ifc_common_psets", "ifc.common"],
                       ["include_site_elevation", "ifc.site_elev"],
-                      ["store_ifc_guid", "ifc.store_guid"],
                       ["revit_psets", "ifc.revit_psets"],
                       ["base_quantities", "ifc.base_q"],
                     ] as const
@@ -2142,8 +2562,55 @@ export default function App() {
         </div>
       )}
 
-      {/* 6. Progress + Calm Footer */}
-      {exporting && (
+      {/* 6. Expandable Failures & Notices Report */}
+      {reportExpanded && hasReportDetails && (
+        <div className="export-report">
+          <div className="export-report-head">
+            <span className="export-report-title">
+              {noticeFailures.length > 0 && noticeItems.length > 0
+                ? `${t(lang, "report.failures_title", { n: noticeFailures.length })}, ${t(
+                    lang,
+                    "report.notices_title",
+                    { n: noticeItems.length }
+                  ).toLowerCase()}`
+                : noticeFailures.length > 0
+                ? t(lang, "report.failures_title", { n: noticeFailures.length })
+                : t(lang, "report.notices_title", { n: noticeItems.length })}
+            </span>
+            <button
+              type="button"
+              className="mini-action"
+              onClick={() => setReportExpanded(false)}
+            >
+              {t(lang, "report.hide")}
+            </button>
+          </div>
+          <div className="export-report-body">
+            {noticeFailures.length > 0 && (
+              <ul className="report-list">
+                {noticeFailures.map((f, i) => (
+                  <li key={`f-${i}`} className="report-item err">
+                    {f.format && <span className="report-tag">{f.format.toUpperCase()}</span>}
+                    <span className="report-msg">{f.message}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {noticeItems.length > 0 && (
+              <ul className="report-list">
+                {noticeItems.map((msg, i) => (
+                  <li key={`n-${i}`} className="report-item note">
+                    <span className="report-msg">{msg}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 7. Progress + Calm Footer */}
+      {exportActive && (
         <div className="progress-bar">
           <div className="progress-fill" />
         </div>
@@ -2153,6 +2620,7 @@ export default function App() {
         <button
           type="button"
           className="dest-btn"
+          disabled={exportBusy}
           title={outDir || t(lang, "dest.tip")}
           onClick={() => void handlePickOutDir()}
         >
@@ -2163,14 +2631,37 @@ export default function App() {
         <div className="footer-right">
           <span
             className={`summary-txt ${
-              statusLine.kind === "err" ? "err" : statusLine.kind === "ok" ? "ok" : ""
-            }`}
+              statusLine.kind === "err"
+                ? "err"
+                : statusLine.kind === "ok"
+                ? "ok"
+                : statusLine.kind === "neutral"
+                ? "neutral"
+                : ""
+            } ${hasReportDetails && !exportActive ? "clickable" : ""}`}
             title={statusLine.text}
+            onClick={() => {
+              if (hasReportDetails && !exportActive) setReportExpanded((o) => !o);
+            }}
           >
             {statusLine.text}
           </span>
 
-          {notice?.openPath && (
+          {hasReportDetails && !exportActive && (
+            <button
+              type="button"
+              className="link-btn"
+              onClick={() => setReportExpanded((o) => !o)}
+            >
+              {reportExpanded
+                ? t(lang, "report.hide")
+                : noticeFailures.length > 0
+                ? t(lang, "report.details", { n: detailsCount })
+                : t(lang, "report.notices", { n: detailsCount })}
+            </button>
+          )}
+
+          {notice?.openPath && !exportActive && (
             <button
               type="button"
               className="link-btn"
@@ -2181,16 +2672,125 @@ export default function App() {
           )}
 
           <button
+            ref={exportBtnRef}
             type="button"
-            className="btn-primary"
-            disabled={!canExport}
-            onClick={() => void handleExport()}
+            className={`btn-action ${exportActive ? "btn-cancel" : "btn-primary"}`}
+            disabled={exportActive ? cancelBtnState.disabled : !canExport}
+            title={
+              exportActive && cancelBtnState.needsBridgeUpdate
+                ? t(lang, "action.cancel_bridge_tip")
+                : undefined
+            }
+            onClick={() => {
+              if (exportActive) handleCancelClick();
+              else void handleExport();
+            }}
           >
-            <Download size={13} strokeWidth={1.8} />
-            <span>{exporting ? t(lang, "action.exporting") : t(lang, "action.export")}</span>
+            <span className="btn-action-face">
+              {exportActive ? (
+                cancelBtnState.label === "stopping" ? (
+                  <>
+                    <RefreshCw size={12.5} strokeWidth={1.7} className="spin" />
+                    <span>{t(lang, "action.stopping")}</span>
+                  </>
+                ) : (
+                  <>
+                    <X size={13} strokeWidth={1.8} />
+                    <span>{t(lang, "action.cancel")}</span>
+                  </>
+                )
+              ) : (
+                <>
+                  <Download size={13} strokeWidth={1.8} />
+                  <span>{t(lang, "action.export")}</span>
+                </>
+              )}
+            </span>
+            <span className="btn-action-sizer" aria-hidden="true">
+              <Download size={13} strokeWidth={1.8} />
+              <span>{t(lang, "action.export")}</span>
+            </span>
+            <span className="btn-action-sizer" aria-hidden="true">
+              <X size={13} strokeWidth={1.8} />
+              <span>{t(lang, "action.cancel")}</span>
+            </span>
+            <span className="btn-action-sizer" aria-hidden="true">
+              <RefreshCw size={12.5} strokeWidth={1.7} />
+              <span>{t(lang, "action.stopping")}</span>
+            </span>
           </button>
         </div>
       </footer>
+
+      {conflictPrompt && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) resolveConflictPrompt("cancel");
+          }}
+        >
+          <div
+            ref={modalRef}
+            className="modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="conflict-dialog-title"
+            aria-describedby="conflict-dialog-desc"
+          >
+            <h2 id="conflict-dialog-title" className="modal-title">
+              {t(lang, "conflict.title")}
+            </h2>
+            <p id="conflict-dialog-desc" className="modal-desc">
+              {conflictPrompt.planned_count >= conflictPrompt.existing.length &&
+              conflictPrompt.planned_count > 0
+                ? t(lang, "conflict.desc", {
+                    existing: conflictPrompt.existing.length,
+                    planned: conflictPrompt.planned_count,
+                  })
+                : t(lang, "conflict.desc_count", {
+                    existing: conflictPrompt.existing.length,
+                  })}
+            </p>
+            <ul className="modal-file-list">
+              {conflictPrompt.existing.map((fullPath, idx) => (
+                <li key={`${fullPath}-${idx}`} className="modal-file-item" title={fullPath}>
+                  {basename(fullPath)}
+                </li>
+              ))}
+            </ul>
+            {!conflictPrompt.can_rename && (
+              <p className="modal-note">{t(lang, "conflict.bridge_note")}</p>
+            )}
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn-secondary btn-replace"
+                onClick={() => resolveConflictPrompt("replace")}
+              >
+                {t(lang, "conflict.replace")}
+              </button>
+              <button
+                ref={modalCancelBtnRef}
+                type="button"
+                className="btn-secondary"
+                onClick={() => resolveConflictPrompt("cancel")}
+              >
+                {t(lang, "conflict.cancel")}
+              </button>
+              <button
+                ref={modalRenameBtnRef}
+                type="button"
+                className="btn-primary"
+                disabled={!conflictPrompt.can_rename}
+                title={!conflictPrompt.can_rename ? t(lang, "conflict.bridge_note") : undefined}
+                onClick={() => resolveConflictPrompt("rename")}
+              >
+                {t(lang, "conflict.rename")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
