@@ -2,7 +2,7 @@
 
 use bimplot_lib::pipe::{OnConflict, CAP_CANCEL_EXPORT, CAP_ON_CONFLICT};
 use bimplot_lib::presets::ExportPreset;
-use bimplot_lib::schedules::{sibling_zip_path, ScheduleCatalogItem};
+use bimplot_lib::schedules::{default_zip_path, ScheduleCatalogItem};
 use bimplot_lib::{
     cancel_export_sync, check_export_conflicts_sync, run_batch_export_sync, ExportRegistry,
 };
@@ -1053,7 +1053,7 @@ fn schedule_rename_keeps_old_file_bytes_intact_and_conflict_check_matches_writte
 
     let old_xlsx = out_dir.join("XLSX").join("schedules.xlsx");
     let old_csv = out_dir.join("CSV").join("Doors.csv");
-    let old_zip = sibling_zip_path(&out_dir);
+    let old_zip = default_zip_path(&out_dir);
     let xlsx_bytes = b"ORIGINAL_XLSX_SENTINEL";
     let csv_bytes = b"ORIGINAL_CSV_SENTINEL";
     let zip_bytes = b"ORIGINAL_ZIP_SENTINEL";
@@ -1135,11 +1135,11 @@ fn schedule_rename_keeps_old_file_bytes_intact_and_conflict_check_matches_writte
     assert_eq!(fs::read(&old_csv).unwrap(), csv_bytes);
     assert_eq!(fs::read(&old_zip).unwrap(), zip_bytes);
 
-    // New files written with _2 suffixes
+    // New files written with _2 suffixes inside out_dir
     assert!(out_dir.join("XLSX").join("schedules_2.xlsx").exists());
     let new_csv = fs::read_to_string(out_dir.join("CSV").join("Doors_2.csv")).unwrap();
     assert!(new_csv.contains("D-NEW"));
-    let new_zip = PathBuf::from(format!("{}_2.zip", out_dir.to_string_lossy()));
+    let new_zip = out_dir.join("sched_ren_2.zip");
     assert!(new_zip.exists());
 
     // One notice mentioning 3 renamed files (xlsx + csv + zip)
@@ -1255,7 +1255,7 @@ fn check_export_conflicts_sheets_skips_empty_dir_checks_existing_and_handles_can
     fs::create_dir_all(existing_dir.join("PDF")).unwrap();
     let existing_pdf = existing_dir.join("PDF").join("A-101.pdf");
     let missing_pdf = existing_dir.join("PDF").join("A-102.pdf");
-    let existing_zip = sibling_zip_path(&existing_dir);
+    let existing_zip = default_zip_path(&existing_dir);
     fs::write(&existing_pdf, b"pdf").unwrap();
     fs::write(&existing_zip, b"zip").unwrap();
 
@@ -1367,4 +1367,81 @@ fn check_export_conflicts_sheets_skips_empty_dir_checks_existing_and_handles_can
     assert!(res_cancel.existing.is_empty());
     assert!(res_cancel.cancelled);
     assert_eq!(reg.active_count(), 0);
+}
+
+#[test]
+fn batch_export_with_zip_packs_archive_in_out_dir_even_with_old_bridge() {
+    let sb = TempSandbox::new("batch_zip_old_bridge");
+    let out_dir = sb.work_dir.join("OUT").join("issue_pack");
+    let out_dir_cl = out_dir.clone();
+
+    let server = FakePipeServer::start(
+        "batch_zip_old_bridge",
+        Arc::new(move |method, params| match method {
+            // Simulate an older bridge without capabilities and without returning zip_path
+            "ping" => ok_ping("SampleModel.rvt"),
+            "batch_export" => {
+                let pdf_dir = out_dir_cl.join("PDF");
+                fs::create_dir_all(&pdf_dir).unwrap();
+                let pdf_file = pdf_dir.join("A-101.pdf");
+                fs::write(&pdf_file, b"pdf-data").unwrap();
+                json!({
+                    "ok": true,
+                    "result": {
+                        "document": "SampleModel.rvt",
+                        "out_dir": params["out_dir"].as_str().unwrap_or(""),
+                        "dry_run": false,
+                        "selected_count": 1,
+                        "planned_count": 1,
+                        "exported_count": 1,
+                        "exported": [
+                            { "format": "pdf", "path": pdf_file.to_string_lossy() }
+                        ],
+                        "zip_path": null
+                    },
+                    "warnings": []
+                })
+            }
+            other => json!({ "ok": false, "error": { "message": format!("unexpected {}", other) } }),
+        }),
+    );
+    sb.register_instance(54010, "2024", &server.pipe_name, "SampleModel.rvt");
+
+    let preset_path = sb.write_preset(
+        "zip_pd.yaml",
+        "schema: export-preset.v1\nid: zip-pd\nname: ZipPD\nscope: sheets\nformats: [pdf]\nfolder_by_format: true\nzip: true\n",
+    );
+
+    let out = sb.run_cli(&[
+        "export",
+        "--profile",
+        preset_path.to_str().unwrap(),
+        "--out",
+        "OUT/issue_pack",
+        "--json",
+    ]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "stdout={stdout}");
+    let doc: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(doc["ok"], json!(true));
+
+    let expected_zip = out_dir.join("issue_pack.zip");
+    assert_eq!(
+        doc["zip_path"].as_str(),
+        Some(expected_zip.to_string_lossy().as_ref())
+    );
+    assert!(expected_zip.exists(), "ZIP must be created inside out_dir");
+
+    // Bridge received post.zip = false so an old bridge never writes a stray sibling ZIP
+    let reqs = server.captured_requests();
+    let exp = reqs
+        .iter()
+        .find(|r| r["method"] == "batch_export")
+        .expect("batch_export not sent");
+    assert_eq!(exp["params"]["post"]["zip"], json!(false));
+    assert!(
+        !sb.work_dir.join("OUT").join("issue_pack.zip").exists(),
+        "sibling ZIP outside out_dir must not be created"
+    );
 }

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Text.Json;
 using Xunit;
@@ -317,29 +318,68 @@ namespace Bimplot.RevitBridge.Tests
         }
 
         [Fact]
-        public void ResolveZipPath_FollowsConflictModeAndSkipsTakenSuffixes()
+        public void ResolveZipPath_PlacesZipInsideOutDirAndFollowsConflictMode()
         {
             string outDir = Path.Combine(Path.GetTempPath(), "bimplot_zip_out", "Package.v1");
+            string baseZip = Path.Combine(outDir, "Package.v1.zip");
+            string secondZip = Path.Combine(outDir, "Package.v1_2.zip");
+            string thirdZip = Path.Combine(outDir, "Package.v1_3.zip");
             var onDisk = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
-                outDir + ".zip",
-                outDir + "_2.zip"
+                baseZip,
+                secondZip
             };
 
-            // Replace mode keeps exact <out_dir>.zip even if it exists on disk
+            // Replace mode keeps <out_dir>/<folder>.zip even if it exists on disk
             string replaceZip = FileNaming.ResolveZipPath(outDir, renameOnConflict: false, p => onDisk.Contains(p), out bool replaceRenamed);
-            Assert.Equal(outDir + ".zip", replaceZip);
+            Assert.Equal(baseZip, replaceZip);
             Assert.False(replaceRenamed);
 
-            // Rename mode picks first free suffix while preserving dots in folder name
+            // Rename mode picks first free suffix inside out_dir while preserving dots in folder name
             string renameZip = FileNaming.ResolveZipPath(outDir + Path.DirectorySeparatorChar, renameOnConflict: true, p => onDisk.Contains(p), out bool renameRenamed);
-            Assert.Equal(outDir + "_3.zip", renameZip);
+            Assert.Equal(thirdZip, renameZip);
             Assert.True(renameRenamed);
 
-            // Rename mode with no existing zip keeps <out_dir>.zip
+            // Rename mode with no existing zip keeps <out_dir>/<folder>.zip
             string freshZip = FileNaming.ResolveZipPath(outDir, renameOnConflict: true, _ => false, out bool freshRenamed);
-            Assert.Equal(outDir + ".zip", freshZip);
+            Assert.Equal(baseZip, freshZip);
             Assert.False(freshRenamed);
+
+            // Drive root falls back to export.zip inside root
+            string rootZip = FileNaming.ResolveZipPath(@"D:\", renameOnConflict: false, _ => false, out bool rootRenamed);
+            Assert.Equal(@"D:\export.zip", rootZip);
+            Assert.False(rootRenamed);
+        }
+
+        [Fact]
+        public void CreateZipFromFiles_PacksOnlyListedFilesInsideOutDirWithoutSelfZip()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "bimplot_zip_pack_" + Guid.NewGuid().ToString("N"));
+            string pdfDir = Path.Combine(dir, "PDF");
+            Directory.CreateDirectory(pdfDir);
+            try
+            {
+                string exported = Path.Combine(pdfDir, "A-101.pdf");
+                string unrelated = Path.Combine(dir, "notes.txt");
+                File.WriteAllText(exported, "pdf-body");
+                File.WriteAllText(unrelated, "ignore-me");
+
+                string destZip = FileNaming.ResolveZipPath(dir, renameOnConflict: false, File.Exists, out _);
+                Assert.Equal(dir, Path.GetDirectoryName(destZip));
+
+                FileNaming.CreateZipFromFiles(dir, new[] { exported, exported, destZip }, destZip);
+                Assert.True(File.Exists(destZip));
+
+                using (var archive = ZipFile.OpenRead(destZip))
+                {
+                    Assert.Single(archive.Entries);
+                    Assert.Equal("PDF/A-101.pdf", archive.Entries[0].FullName);
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
         }
     }
 }

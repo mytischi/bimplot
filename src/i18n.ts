@@ -44,7 +44,6 @@ const RU: Record<string, string> = {
   "adv.images": "Изображения",
   "adv.schedules": "Спецификации",
   "adv.naming": "Имена и файлы",
-  "adv.hide": "Скрыть",
 
   "pdf.paper": "Формат листа",
   "pdf.auto": "Авто (по штампу)",
@@ -152,6 +151,7 @@ const RU: Record<string, string> = {
   "status.stopping": "Останавливается… Revit допишет текущий файл",
   "status.cancelled": "Выгрузка отменена, готово файлов: {n}",
   "status.done": "Готово: {n} файлов, {sec} с",
+  "status.done_zip": "Готово: {n} файлов + ZIP, {sec} с",
   "status.export_error_msg": "Экспортировано {exported}, ошибок: {failed} — {msg}",
   "status.export_error": "Экспортировано {exported}, ошибок: {failed}",
   "status.export_zero": "Файлы не созданы (экспортировано 0, ошибок: 0)",
@@ -222,7 +222,6 @@ const EN: Record<string, string> = {
   "adv.images": "Images",
   "adv.schedules": "Schedules",
   "adv.naming": "Naming & files",
-  "adv.hide": "Hide",
 
   "pdf.paper": "Paper size",
   "pdf.auto": "Auto (TitleBlock)",
@@ -330,6 +329,7 @@ const EN: Record<string, string> = {
   "status.stopping": "Stopping… Revit will finish the current file first",
   "status.cancelled": "Export cancelled, files written: {n}",
   "status.done": "Done: {n} files, {sec}s",
+  "status.done_zip": "Done: {n} files + ZIP, {sec}s",
   "status.export_error_msg": "Exported {exported}, failed: {failed} — {msg}",
   "status.export_error": "Exported {exported}, failed: {failed}",
   "status.export_zero": "No files created (exported 0, failed: 0)",

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -406,22 +407,81 @@ namespace Bimplot.RevitBridge
             out bool renamed)
         {
             string trimmed = (outDir ?? string.Empty).TrimEnd('\\', '/');
+            string dir = trimmed;
+            if (dir.Length == 2 && dir[1] == ':')
+                dir += Path.DirectorySeparatorChar;
+            else if (string.IsNullOrEmpty(dir))
+                dir = outDir ?? string.Empty;
+
+            string stem = Path.GetFileName(trimmed);
+            if (string.IsNullOrEmpty(stem))
+                stem = "export";
+
             if (!renameOnConflict)
             {
                 renamed = false;
-                return trimmed + ".zip";
-            }
-
-            string parent = Path.GetDirectoryName(trimmed);
-            string stem = Path.GetFileName(trimmed);
-            if (string.IsNullOrEmpty(stem))
-            {
-                renamed = false;
-                return trimmed + ".zip";
+                return string.IsNullOrEmpty(dir) ? stem + ".zip" : Path.Combine(dir, stem + ".zip");
             }
 
             var reserver = new PathReserver(existsOnDisk);
-            return reserver.ReserveUnique(parent ?? string.Empty, stem, ".zip", out renamed);
+            return reserver.ReserveUnique(dir, stem, ".zip", out renamed);
+        }
+
+        public static string RelativeZipEntryName(string rootDir, string filePath)
+        {
+            string normRoot = (rootDir ?? string.Empty).Replace('/', '\\').TrimEnd('\\');
+            string normFile = (filePath ?? string.Empty).Replace('/', '\\');
+            if (!string.IsNullOrEmpty(normRoot)
+                && normFile.Length > normRoot.Length
+                && normFile.StartsWith(normRoot, StringComparison.OrdinalIgnoreCase)
+                && normFile[normRoot.Length] == '\\')
+            {
+                string rel = normFile.Substring(normRoot.Length + 1).TrimStart('\\').Replace('\\', '/');
+                if (!string.IsNullOrEmpty(rel))
+                    return rel;
+            }
+            string name = Path.GetFileName(normFile);
+            return string.IsNullOrEmpty(name) ? "file" : name;
+        }
+
+        public static void CreateZipFromFiles(string rootDir, IEnumerable<string> filePaths, string destZip)
+        {
+            string destDir = Path.GetDirectoryName(destZip);
+            if (!string.IsNullOrEmpty(destDir))
+                Directory.CreateDirectory(destDir);
+
+            string destFull = Path.GetFullPath(destZip);
+            string tempZip = Path.Combine(
+                string.IsNullOrEmpty(destDir) ? "." : destDir,
+                $".{Path.GetFileName(destZip)}.{Guid.NewGuid():N}.tmp");
+
+            try
+            {
+                var seenEntries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                using (var archive = ZipFile.Open(tempZip, ZipArchiveMode.Create))
+                {
+                    foreach (string fp in filePaths)
+                    {
+                        if (string.IsNullOrWhiteSpace(fp) || !File.Exists(fp))
+                            continue;
+                        if (string.Equals(Path.GetFullPath(fp), destFull, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        string entryName = RelativeZipEntryName(rootDir, fp);
+                        if (!seenEntries.Add(entryName))
+                            continue;
+                        archive.CreateEntryFromFile(fp, entryName, CompressionLevel.Optimal);
+                    }
+                }
+
+                if (File.Exists(destZip))
+                    File.Delete(destZip);
+                File.Move(tempZip, destZip);
+            }
+            catch
+            {
+                try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { }
+                throw;
+            }
         }
     }
 }

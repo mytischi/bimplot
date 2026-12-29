@@ -16,8 +16,8 @@ use presets::{
     write_preset_to_path, ExportPreset,
 };
 use schedules::{
-    cancelled_schedule_export_result, check_schedule_conflicts, export_schedules, sibling_zip_path,
-    ScheduleCatalogItem, ScheduleExportResult, ScheduleTable,
+    cancelled_schedule_export_result, check_schedule_conflicts, default_zip_path, export_schedules,
+    resolve_zip_path, zip_files, ScheduleCatalogItem, ScheduleExportResult, ScheduleTable,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -204,7 +204,7 @@ pub fn should_skip_conflict_rpc(out_dir: &str, make_zip: bool) -> bool {
     if !dir_is_missing_or_empty(Path::new(out_dir)) {
         return false;
     }
-    if make_zip && sibling_zip_path(Path::new(out_dir)).exists() {
+    if make_zip && default_zip_path(Path::new(out_dir)).exists() {
         return false;
     }
     true
@@ -334,7 +334,7 @@ pub fn check_export_conflicts_sync(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or(out_dir);
-        let zp = sibling_zip_path(Path::new(effective_out));
+        let zp = default_zip_path(Path::new(effective_out));
         if zp.exists() {
             let zp_str = zp.to_string_lossy().to_string();
             let key = zp_str.replace('/', "\\").to_lowercase();
@@ -350,6 +350,139 @@ pub fn check_export_conflicts_sync(
         can_rename,
         cancelled: false,
     })
+}
+
+pub fn disable_bridge_zip(params: &mut Value) {
+    if let Some(post) = params.get_mut("post").and_then(Value::as_object_mut) {
+        post.insert("zip".to_string(), json!(false));
+    }
+}
+
+/// Packs exported batch files into `<out_dir>/<folder>.zip` on the Rust side so Pack ZIP
+/// works reliably across all bridge versions (including older bridges still loaded in Revit),
+/// keeps the archive inside the chosen output folder, and never zips unrelated files.
+pub fn apply_batch_export_zip(
+    res: &mut Value,
+    make_zip: bool,
+    fallback_out_dir: &str,
+    on_conflict: OnConflict,
+    cancel_flag: Option<&AtomicBool>,
+) {
+    if !make_zip {
+        return;
+    }
+    let Some(obj) = res.as_object_mut() else {
+        return;
+    };
+    if obj.get("dry_run").and_then(Value::as_bool) == Some(true)
+        || obj.get("cancelled").and_then(Value::as_bool) == Some(true)
+    {
+        return;
+    }
+    if cancel_flag
+        .map(|f| f.load(Ordering::SeqCst))
+        .unwrap_or(false)
+    {
+        obj.insert("cancelled".to_string(), json!(true));
+        obj.insert("zip_path".to_string(), Value::Null);
+        return;
+    }
+    let exported_count = obj
+        .get("exported_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if exported_count == 0 {
+        return;
+    }
+
+    let effective_out = obj
+        .get("out_dir")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_out_dir)
+        .to_string();
+    let out_path = Path::new(&effective_out);
+
+    let mut files_to_zip: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if let Some(exported) = obj.get("exported").and_then(Value::as_array) {
+        for item in exported {
+            if let Some(p) = item.get("path").and_then(Value::as_str) {
+                if !p.is_empty() && Path::new(p).is_file() {
+                    let key = p.replace('/', "\\").to_lowercase();
+                    if seen.insert(key) {
+                        files_to_zip.push(p.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(aux) = obj.get("auxiliary_files").and_then(Value::as_array) {
+        for item in aux {
+            if let Some(p) = item.as_str() {
+                if !p.is_empty() && Path::new(p).is_file() {
+                    let key = p.replace('/', "\\").to_lowercase();
+                    if seen.insert(key) {
+                        files_to_zip.push(p.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let push_zip_failure = |obj: &mut serde_json::Map<String, Value>, message: String| {
+        obj.insert("zip_path".to_string(), Value::Null);
+        let failures = obj
+            .entry("failures".to_string())
+            .or_insert_with(|| json!([]));
+        if let Some(arr) = failures.as_array_mut() {
+            arr.push(json!({ "format": "zip", "message": message }));
+        }
+        let prev_failed = obj
+            .get("failed_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        obj.insert("failed_count".to_string(), json!(prev_failed + 1));
+    };
+
+    if files_to_zip.is_empty() {
+        push_zip_failure(
+            obj,
+            "No exported files were found on disk to pack into ZIP.".to_string(),
+        );
+        return;
+    }
+
+    let (zip_path, zip_renamed) = resolve_zip_path(out_path, on_conflict);
+    match zip_files(out_path, &files_to_zip, &zip_path) {
+        Ok(()) => {
+            obj.insert(
+                "zip_path".to_string(),
+                json!(zip_path.to_string_lossy().to_string()),
+            );
+            if on_conflict == OnConflict::Rename && zip_renamed {
+                let zname = zip_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("export.zip");
+                let notices = obj
+                    .entry("notices".to_string())
+                    .or_insert_with(|| json!([]));
+                if let Some(arr) = notices.as_array_mut() {
+                    arr.push(json!(format!(
+                        "Kept existing archive: saved ZIP as '{}'.",
+                        zname
+                    )));
+                }
+            }
+        }
+        Err(e) => {
+            push_zip_failure(
+                obj,
+                format!("Failed creating '{}': {}", zip_path.display(), e),
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -372,6 +505,9 @@ pub fn run_batch_export_sync(
     }
 
     let mut params = preset_to_rpc_params(preset, out_dir, selected_ids, false);
+    if preset.zip {
+        disable_bridge_zip(&mut params);
+    }
     attach_export_options(&mut params, Some(on_conflict), export_id);
     if let Some(doc) = expected_document {
         if let Some(obj) = params.as_object_mut() {
@@ -380,7 +516,11 @@ pub fn run_batch_export_sync(
     }
 
     match call_long_export_raw(&t.meta.pipe_name, "batch_export", params) {
-        Ok(resp) => Ok(finalize_batch_export_response(&resp)),
+        Ok(resp) => {
+            let mut result = finalize_batch_export_response(&resp);
+            apply_batch_export_zip(&mut result, preset.zip, out_dir, on_conflict, Some(guard.flag()));
+            Ok(result)
+        }
         Err(err) if err.is_cancelled() => Ok(cancelled_batch_export_result(out_dir)),
         Err(err) => Err(err.message),
     }
@@ -895,18 +1035,80 @@ mod tests {
         assert!(!out_dir_has_token(r"D:\OUT\2026-12-25"));
         assert!(!should_skip_conflict_rpc(r"D:\OUT\{Date}", false));
 
-        // Empty folder -> skip unless zip exists and make_zip is true
+        // Empty folder -> skip; once zip exists inside folder, folder is non-empty -> never skip
         std::fs::create_dir_all(&dir).unwrap();
         assert!(should_skip_conflict_rpc(&dir_str, false));
-        let zp = sibling_zip_path(&dir);
+        assert!(should_skip_conflict_rpc(&dir_str, true));
+        let zp = default_zip_path(&dir);
         std::fs::write(&zp, b"zip").unwrap();
-        assert!(should_skip_conflict_rpc(&dir_str, false));
         assert!(!should_skip_conflict_rpc(&dir_str, true));
         let _ = std::fs::remove_file(&zp);
 
         // Non-empty folder -> never skip
         std::fs::write(dir.join("existing.pdf"), b"pdf").unwrap();
         assert!(!should_skip_conflict_rpc(&dir_str, false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_batch_export_zip_packs_exported_and_auxiliary_files_inside_out_dir() {
+        let dir = temp_dir("batch_zip");
+        let dwg_dir = dir.join("DWG");
+        std::fs::create_dir_all(&dwg_dir).unwrap();
+        let main_dwg = dwg_dir.join("A-101.dwg");
+        let xref_img = dwg_dir.join("logo.png");
+        let unrelated = dir.join("notes.txt");
+        std::fs::write(&main_dwg, b"dwg-bytes").unwrap();
+        std::fs::write(&xref_img, b"png-bytes").unwrap();
+        std::fs::write(&unrelated, b"ignore-me").unwrap();
+
+        let dir_str = dir.to_string_lossy().to_string();
+        let mut res = json!({
+            "out_dir": dir_str,
+            "dry_run": false,
+            "cancelled": false,
+            "exported_count": 1,
+            "failed_count": 0,
+            "failures": [],
+            "notices": [],
+            "exported": [{ "format": "dwg", "path": main_dwg.to_string_lossy() }],
+            "auxiliary_files": [xref_img.to_string_lossy()]
+        });
+
+        apply_batch_export_zip(&mut res, true, &dir_str, OnConflict::Replace, None);
+        let expected_zip = default_zip_path(&dir);
+        assert_eq!(
+            res["zip_path"].as_str(),
+            Some(expected_zip.to_string_lossy().as_ref())
+        );
+        assert!(expected_zip.exists());
+        assert_eq!(res["failed_count"], json!(0));
+
+        let f = std::fs::File::open(&expected_zip).unwrap();
+        let mut archive = zip::ZipArchive::new(f).unwrap();
+        assert_eq!(archive.len(), 2);
+        assert!(archive.by_name("DWG/A-101.dwg").is_ok());
+        assert!(archive.by_name("DWG/logo.png").is_ok());
+        drop(archive);
+
+        // Rename mode preserves existing archive and creates _2.zip inside out_dir
+        let mut res2 = json!({
+            "out_dir": dir_str,
+            "dry_run": false,
+            "cancelled": false,
+            "exported_count": 1,
+            "failed_count": 0,
+            "failures": [],
+            "notices": [],
+            "exported": [{ "format": "dwg", "path": main_dwg.to_string_lossy() }]
+        });
+        apply_batch_export_zip(&mut res2, true, &dir_str, OnConflict::Rename, None);
+        let zip2 = res2["zip_path"].as_str().unwrap();
+        assert!(zip2.ends_with("_2.zip"), "zip2={zip2}");
+        assert!(Path::new(zip2).parent() == Some(dir.as_path()));
+        assert!(Path::new(zip2).exists());
+        assert!(!res2["notices"].as_array().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

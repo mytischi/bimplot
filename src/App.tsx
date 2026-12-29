@@ -195,7 +195,7 @@ export default function App() {
   const exportActive = exportPhase === "checking" || exportPhase === "running";
 
   // Self-update state
-  const [appVersion, setAppVersion] = useState<string>("0.1.2");
+  const [appVersion, setAppVersion] = useState<string>("0.1.3");
   const [updatePhase, setUpdatePhase] = useState<
     "idle" | "checking" | "available" | "installing" | "restart"
   >("idle");
@@ -979,7 +979,9 @@ export default function App() {
       } else if (outcome.status === "success") {
         setNotice({
           kind: "ok",
-          text: t(curLang, "status.done", { n: outcome.exportedCount, sec }),
+          text: outcome.zipPath
+            ? t(curLang, "status.done_zip", { n: outcome.exportedCount, sec })
+            : t(curLang, "status.done", { n: outcome.exportedCount, sec }),
           openPath: outcome.openPath,
           failures: outcome.failures,
           notices: outcome.notices,
@@ -1201,7 +1203,6 @@ export default function App() {
       {/* 1. Calm Frameless Titlebar */}
       <header className="titlebar" onMouseDown={handleTitlebarMouseDown}>
         <div className="tb-left">
-          <span className="brand">{"{arch++}"}</span>
           <span className="win-title">{t(lang, "win.title")}</span>
         </div>
 
@@ -1645,7 +1646,7 @@ export default function App() {
                 return (
                   <tr
                     key={rk}
-                    className={!checked ? "dim" : ""}
+                    className={selectedScopeIds.length > 0 && !checked ? "dim" : ""}
                     onClick={(e) => {
                       if ((e.target as HTMLElement).tagName === "INPUT") return;
                       toggleRow(idx, row.id, e.shiftKey);
@@ -1819,13 +1820,6 @@ export default function App() {
                 )
               )}
             </div>
-            <button
-              type="button"
-              className="mini-action"
-              onClick={() => setDrawerOpen(false)}
-            >
-              {t(lang, "adv.hide")}
-            </button>
           </div>
 
           <div className="adv-body">

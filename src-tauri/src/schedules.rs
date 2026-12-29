@@ -86,22 +86,30 @@ fn path_key(p: &Path) -> String {
     p.to_string_lossy().replace('/', "\\").to_lowercase()
 }
 
-pub fn sibling_zip_path(out_dir: &Path) -> PathBuf {
+fn zip_stem_for_dir(out_dir: &Path) -> String {
     let trimmed = out_dir.to_string_lossy();
     let trimmed = trimmed.trim_end_matches(['\\', '/']);
-    PathBuf::from(format!("{}.zip", trimmed))
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("export")
+        .to_string()
+}
+
+pub fn default_zip_path(out_dir: &Path) -> PathBuf {
+    out_dir.join(format!("{}.zip", zip_stem_for_dir(out_dir)))
 }
 
 pub fn resolve_zip_path(out_dir: &Path, on_conflict: OnConflict) -> (PathBuf, bool) {
-    let base = sibling_zip_path(out_dir);
+    let base = default_zip_path(out_dir);
     if on_conflict == OnConflict::Replace || !base.exists() {
         return (base, false);
     }
-    let trimmed = out_dir.to_string_lossy();
-    let trimmed = trimmed.trim_end_matches(['\\', '/']);
+    let stem = zip_stem_for_dir(out_dir);
     let mut n = 2usize;
     loop {
-        let cand = PathBuf::from(format!("{}_{}.zip", trimmed, n));
+        let cand = out_dir.join(format!("{}_{}.zip", stem, n));
         if !cand.exists() {
             return (cand, true);
         }
@@ -1035,20 +1043,88 @@ fn unique_excel_sheet_name(raw: &str, used: &mut HashSet<String>) -> String {
     }
 }
 
-fn zip_files(root: &Path, files: &[String], dest_zip: &Path) -> Result<(), String> {
-    let f = File::create(dest_zip).map_err(|e| e.to_string())?;
-    let mut zw = zip::ZipWriter::new(f);
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
-    for fp in files {
-        let p = Path::new(fp);
-        let rel = p.strip_prefix(root).unwrap_or(p);
-        let name = rel.to_string_lossy().replace('\\', "/");
-        zw.start_file(name, opts).map_err(|e| e.to_string())?;
-        let data = fs::read(p).map_err(|e| e.to_string())?;
-        zw.write_all(&data).map_err(|e| e.to_string())?;
+fn relative_zip_entry_name(root: &Path, file: &Path) -> String {
+    if let Ok(rel) = file.strip_prefix(root) {
+        let s = rel.to_string_lossy().replace('\\', "/");
+        if !s.is_empty() {
+            return s;
+        }
     }
-    zw.finish().map_err(|e| e.to_string())?;
+
+    let root_norm = root
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+    let file_norm = file.to_string_lossy().replace('/', "\\");
+    if !root_norm.is_empty() && file_norm.len() > root_norm.len() {
+        let prefix = &file_norm[..root_norm.len()];
+        let rest = &file_norm[root_norm.len()..];
+        if prefix.eq_ignore_ascii_case(&root_norm) && rest.starts_with('\\') {
+            let trimmed = rest.trim_start_matches('\\').replace('\\', "/");
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+
+    file.file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string())
+}
+
+pub fn zip_files(root: &Path, files: &[String], dest_zip: &Path) -> Result<(), String> {
+    if let Some(parent) = dest_zip.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+
+    static ZIP_TMP_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    let seq = ZIP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = dest_zip
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("export.zip");
+    let tmp_zip = dest_zip
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".{}.{}.{}.tmp", fname, std::process::id(), seq));
+
+    let dest_key = path_key(dest_zip);
+    let write_res = (|| -> Result<(), String> {
+        let f = File::create(&tmp_zip).map_err(|e| e.to_string())?;
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let mut seen_entries: HashSet<String> = HashSet::new();
+
+        for fp in files {
+            let p = Path::new(fp);
+            if path_key(p) == dest_key {
+                continue;
+            }
+            let name = relative_zip_entry_name(root, p);
+            if !seen_entries.insert(name.to_lowercase()) {
+                continue;
+            }
+            zw.start_file(name, opts).map_err(|e| e.to_string())?;
+            let mut src = File::open(p).map_err(|e| e.to_string())?;
+            std::io::copy(&mut src, &mut zw).map_err(|e| e.to_string())?;
+        }
+        zw.finish().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_zip);
+        return Err(err);
+    }
+
+    if let Err(e) = fs::rename(&tmp_zip, dest_zip) {
+        let _ = fs::remove_file(&tmp_zip);
+        return Err(e.to_string());
+    }
     Ok(())
 }
 
@@ -1137,12 +1213,12 @@ mod tests {
         assert!(res
             .zip_path
             .as_ref()
-            .map(|z| Path::new(z).exists())
+            .map(|z| {
+                let zp = Path::new(z);
+                zp.exists() && zp.parent() == Some(tmp.as_path())
+            })
             .unwrap_or(false));
         let _ = fs::remove_dir_all(&tmp);
-        if let Some(z) = res.zip_path {
-            let _ = fs::remove_file(z);
-        }
     }
 
     #[test]
@@ -1480,7 +1556,7 @@ mod tests {
         let old_xlsx = xlsx_dir.join("schedules.xlsx");
         let old_csv = csv_dir.join("Doors.csv");
         let old_csv_2 = csv_dir.join("Doors_2.csv");
-        let old_zip = sibling_zip_path(&tmp);
+        let old_zip = default_zip_path(&tmp);
 
         let xlsx_sentinel = b"OLD_XLSX_BYTES";
         let csv_sentinel = b"OLD_CSV_BYTES";
@@ -1516,10 +1592,10 @@ mod tests {
         assert_eq!(fs::read(&old_csv_2).unwrap(), csv2_sentinel);
         assert_eq!(fs::read(&old_zip).unwrap(), zip_sentinel);
 
-        // New files get first free suffix
+        // New files get first free suffix inside out_dir
         let new_xlsx = xlsx_dir.join("schedules_2.xlsx");
         let new_csv = csv_dir.join("Doors_3.csv");
-        let new_zip = PathBuf::from(format!("{}_2.zip", tmp.to_string_lossy()));
+        let new_zip = tmp.join(format!("{}_2.zip", zip_stem_for_dir(&tmp)));
         assert!(new_xlsx.exists());
         assert!(new_csv.exists());
         assert_eq!(
@@ -1533,8 +1609,6 @@ mod tests {
         assert!(res.notices[0].contains("3"), "notice={}", res.notices[0]);
 
         let _ = fs::remove_dir_all(&tmp);
-        let _ = fs::remove_file(&old_zip);
-        let _ = fs::remove_file(&new_zip);
     }
 
     #[test]
@@ -1623,7 +1697,35 @@ mod tests {
         assert_eq!(res.failed_count, 0);
         assert!(res.files.is_empty());
         assert!(res.zip_path.is_none());
-        assert!(!sibling_zip_path(&tmp).exists());
+        assert!(!default_zip_path(&tmp).exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn zip_files_creates_archive_inside_out_dir_with_only_listed_files() {
+        let tmp = temp_dir("in_dir_zip");
+        let pdf_dir = tmp.join("PDF");
+        fs::create_dir_all(&pdf_dir).unwrap();
+        let exported = pdf_dir.join("A-101.pdf");
+        let unrelated = tmp.join("unrelated.txt");
+        fs::write(&exported, b"pdf-content").unwrap();
+        fs::write(&unrelated, b"should-not-be-zipped").unwrap();
+
+        let zp = default_zip_path(&tmp);
+        assert_eq!(zp.parent(), Some(tmp.as_path()));
+        zip_files(
+            &tmp,
+            &[exported.to_string_lossy().to_string()],
+            &zp,
+        )
+        .unwrap();
+        assert!(zp.exists());
+
+        let f = File::open(&zp).unwrap();
+        let archive = zip::ZipArchive::new(f).unwrap();
+        assert_eq!(archive.len(), 1);
+        assert_eq!(read_zip_entry(&zp, "PDF/A-101.pdf"), "pdf-content");
 
         let _ = fs::remove_dir_all(&tmp);
     }

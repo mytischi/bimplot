@@ -1,4 +1,4 @@
-use crate::{out_dir_has_token, pipe, presets, schedules, update};
+use crate::{apply_batch_export_zip, disable_bridge_zip, out_dir_has_token, pipe, presets, schedules, update};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -179,7 +179,7 @@ fn snapshot_existing_paths(out_dir: &Path, make_zip: bool) -> HashSet<String> {
         collect_existing_files_recursive(out_dir, &mut set);
     }
     if make_zip {
-        let zp = schedules::sibling_zip_path(out_dir);
+        let zp = schedules::default_zip_path(out_dir);
         if zp.is_file() {
             set.insert(norm_path_key(&zp.to_string_lossy()));
         }
@@ -522,13 +522,28 @@ fn run_cli(cli: &Cli) -> Result<ExitCode, String> {
                 ids,
                 *plan,
             );
+            if !*plan && preset.zip {
+                disable_bridge_zip(&mut params);
+            }
             pipe::attach_export_options(&mut params, Some(*on_conflict), Some(&export_id));
             let mut res = match pipe::call_long_export_raw(
                 &target.meta.pipe_name,
                 "batch_export",
                 params,
             ) {
-                Ok(resp) => pipe::finalize_batch_export_response(&resp),
+                Ok(resp) => {
+                    let mut finalized = pipe::finalize_batch_export_response(&resp);
+                    if !*plan {
+                        apply_batch_export_zip(
+                            &mut finalized,
+                            preset.zip,
+                            &resolved_out_str,
+                            *on_conflict,
+                            None,
+                        );
+                    }
+                    finalized
+                }
                 Err(err) if err.is_cancelled() => {
                     pipe::cancelled_batch_export_result(&resolved_out_str)
                 }

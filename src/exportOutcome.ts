@@ -9,6 +9,7 @@ export interface ExportOutcomeInput {
   failures?: ExportFailure[];
   notices?: string[];
   out_dir?: string;
+  zip_path?: string | null;
   cancelled?: boolean;
 }
 
@@ -24,6 +25,7 @@ export interface ExportOutcome {
   hasDetails: boolean;
   isError: boolean;
   openPath?: string;
+  zipPath?: string;
 }
 
 /**
@@ -41,6 +43,10 @@ export function classifyExportOutcome(res: ExportOutcomeInput): ExportOutcome {
     failures.find((f) => typeof f.message === "string" && f.message.trim().length > 0)?.message.trim() ??
     null;
   const hasDetails = failures.length > 0 || notices.length > 0;
+  const zipPath =
+    typeof res.zip_path === "string" && res.zip_path.trim().length > 0
+      ? res.zip_path.trim()
+      : undefined;
 
   if (res.cancelled === true) {
     return {
@@ -53,6 +59,7 @@ export function classifyExportOutcome(res: ExportOutcomeInput): ExportOutcome {
       hasDetails,
       isError: false,
       openPath: exportedCount > 0 && res.out_dir ? res.out_dir : undefined,
+      zipPath,
     };
   }
 
@@ -75,6 +82,7 @@ export function classifyExportOutcome(res: ExportOutcomeInput): ExportOutcome {
     hasDetails,
     isError: status !== "success",
     openPath: res.out_dir || undefined,
+    zipPath,
   };
 }
 
@@ -184,7 +192,12 @@ export function resolveSelectionAfterRefresh(params: {
     params.prevDocKey !== params.nextDocKey;
 
   if (isFreshLoad || docChanged) {
-    return new Set(params.allCatalogIds);
+    return new Set();
   }
-  return params.prevSelected;
+  const validIds = new Set(params.allCatalogIds);
+  const preserved = new Set<number>();
+  for (const id of params.prevSelected) {
+    if (validIds.has(id)) preserved.add(id);
+  }
+  return preserved;
 }

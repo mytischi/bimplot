@@ -18,6 +18,7 @@ test("classifyExportOutcome: full success without notices", () => {
     failures: [],
     notices: [],
     out_dir: "D:\\OUT",
+    zip_path: "D:\\OUT\\OUT.zip",
   });
 
   assert.equal(res.status, "success");
@@ -27,6 +28,7 @@ test("classifyExportOutcome: full success without notices", () => {
   assert.equal(res.firstFailureMessage, null);
   assert.equal(res.hasDetails, false);
   assert.equal(res.openPath, "D:\\OUT");
+  assert.equal(res.zipPath, "D:\\OUT\\OUT.zip");
 });
 
 test("classifyExportOutcome: success with notices stays non-error and exposes notices", () => {
@@ -122,36 +124,36 @@ test("isDocumentChangedError matches document mismatch messages without false po
   assert.equal(isDocumentChangedError(""), false);
 });
 
-test("resolveSelectionAfterRefresh handles fresh load, same doc, different doc, and explicit clear", () => {
+test("resolveSelectionAfterRefresh leaves fresh load and switched doc unselected, and preserves valid ids on same-doc refresh", () => {
   const docA = documentKey({ document: "ProjA.rvt", path: "D:\\A\\ProjA.rvt" });
   const docB = documentKey({ document: "ProjB.rvt", path: "D:\\B\\ProjB.rvt" });
 
-  // Fresh load selects all
+  // Fresh load starts empty (sheets and views are not pre-selected by default)
   const fresh = resolveSelectionAfterRefresh({
     prevDocKey: null,
     nextDocKey: docA,
     prevSelected: new Set(),
     allCatalogIds: [101, 102, 103],
   });
-  assert.deepEqual([...fresh], [101, 102, 103]);
+  assert.deepEqual([...fresh], []);
 
-  // Same document refresh preserves user's partial selection
+  // Same document refresh preserves user's partial selection and drops removed IDs
   const same = resolveSelectionAfterRefresh({
     prevDocKey: docA,
     nextDocKey: docA,
-    prevSelected: new Set([102]),
+    prevSelected: new Set([102, 999]),
     allCatalogIds: [101, 102, 103, 104],
   });
   assert.deepEqual([...same], [102]);
 
-  // Different document clears old IDs and selects all new IDs
+  // Different document clears old IDs and starts empty
   const switched = resolveSelectionAfterRefresh({
     prevDocKey: docA,
     nextDocKey: docB,
     prevSelected: new Set([102]),
     allCatalogIds: [201, 202],
   });
-  assert.deepEqual([...switched], [201, 202]);
+  assert.deepEqual([...switched], []);
 
   // Explicit clear (after active-document-changed export failure) leaves selection empty
   const cleared = resolveSelectionAfterRefresh({

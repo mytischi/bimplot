@@ -489,6 +489,7 @@ namespace Bimplot.RevitBridge
 
             var plannedFiles = new List<object>();
             var exportedFiles = new List<object>();
+            var auxiliaryFiles = new List<string>();
             var missingTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var reserver = renameOnConflict ? new PathReserver(File.Exists) : new PathReserver();
             int plannedExistingConflictRenames = 0;
@@ -732,7 +733,7 @@ namespace Bimplot.RevitBridge
                         try
                         {
                             var opts = BuildDwgOptions(job.Item.SourceDoc, setupName, mergedViews, sharedCoords, acadVer);
-                            ExportSingleDwg(job.Item.SourceDoc, job.Item.View.Id, opts, job.Dest, cleanupPcp, renameOnConflict, reserver, warnings, job.Item.View.Name, ref existingConflictRenames);
+                            ExportSingleDwg(job.Item.SourceDoc, job.Item.View.Id, opts, job.Dest, cleanupPcp, renameOnConflict, reserver, warnings, job.Item.View.Name, auxiliaryFiles, ref existingConflictRenames);
                             exportedFiles.Add(MakeEntry("dwg", job.Dest, job.Item));
                             if (job.RenamedForExisting) existingConflictRenames++;
                         }
@@ -785,7 +786,7 @@ namespace Bimplot.RevitBridge
 
             // 5. Post-processing (optional ZIP) — never discard finished export results on ZIP failure
             string zipPath = null;
-            if (!dryRun && !cancelled && JsonCodec.GetBool(postObj, "zip", false))
+            if (!dryRun && !cancelled && exportedFiles.Count > 0 && JsonCodec.GetBool(postObj, "zip", false))
             {
                 if (IsCancelled(isCancelled))
                 {
@@ -796,9 +797,19 @@ namespace Bimplot.RevitBridge
                     string candidateZip = FileNaming.ResolveZipPath(outDir, renameOnConflict, File.Exists, out bool zipRenamed);
                     try
                     {
-                        if (!renameOnConflict && File.Exists(candidateZip))
-                            File.Delete(candidateZip);
-                        ZipFile.CreateFromDirectory(outDir, candidateZip, CompressionLevel.Optimal, includeBaseDirectory: false);
+                        var filesToZip = new List<string>();
+                        foreach (var entry in exportedFiles)
+                        {
+                            if (entry is Dictionary<string, object> dict
+                                && dict.TryGetValue("path", out var pObj)
+                                && pObj is string pStr
+                                && !string.IsNullOrEmpty(pStr))
+                            {
+                                filesToZip.Add(pStr);
+                            }
+                        }
+                        filesToZip.AddRange(auxiliaryFiles);
+                        FileNaming.CreateZipFromFiles(outDir, filesToZip, candidateZip);
                         zipPath = candidateZip;
                         if (zipRenamed)
                             existingConflictRenames++;
@@ -830,7 +841,8 @@ namespace Bimplot.RevitBridge
                 ["cancelled"] = cancelled,
                 ["zip_path"] = zipPath,
                 ["planned"] = plannedFiles,
-                ["exported"] = exportedFiles
+                ["exported"] = exportedFiles,
+                ["auxiliary_files"] = auxiliaryFiles
             };
         }
 
@@ -1065,6 +1077,7 @@ namespace Bimplot.RevitBridge
             PathReserver reserver,
             List<Dictionary<string, object>> warnings,
             string viewName,
+            List<string> auxiliaryFiles,
             ref int existingConflictRenames)
         {
             string tempDir = CreateTempDir("dwg");
@@ -1097,6 +1110,7 @@ namespace Bimplot.RevitBridge
                             continue;
                         }
                         CopyToDest(xref, xrefDest);
+                        auxiliaryFiles.Add(xrefDest);
                     }
                 }
                 // Images on the sheet (logos, planting, scans) stay separate files that the DWG links by
@@ -1106,10 +1120,19 @@ namespace Bimplot.RevitBridge
                     string imageName = Path.GetFileName(image);
                     string imageDest = Path.Combine(Path.GetDirectoryName(destPath), imageName);
                     if (reserver.TryReserveExact(imageDest))
+                    {
                         CopyToDest(image, imageDest);
-                    else if (!FileNaming.SameContent(image, imageDest))
+                        auxiliaryFiles.Add(imageDest);
+                    }
+                    else if (FileNaming.SameContent(image, imageDest))
+                    {
+                        auxiliaryFiles.Add(imageDest);
+                    }
+                    else
+                    {
                         AddWarn(warnings, "dwg_export",
                             $"'{viewName}' links the image '{imageName}', but a different file with that name is already in the folder and was kept.");
+                    }
                 }
                 if (!cleanupPcp)
                 {
@@ -1127,10 +1150,13 @@ namespace Bimplot.RevitBridge
                             if (pcpReason == PathRenameReason.ExistingFile)
                                 existingConflictRenames++;
                             CopyToDest(pcp, pcpDest);
+                            auxiliaryFiles.Add(pcpDest);
                         }
                         else
                         {
-                            CopyToDest(pcp, Path.Combine(destDir, pcpName));
+                            string pcpDest = Path.Combine(destDir, pcpName);
+                            CopyToDest(pcp, pcpDest);
+                            auxiliaryFiles.Add(pcpDest);
                         }
                     }
                 }

@@ -185,7 +185,8 @@ const demoActiveExports = new Map<string, { cancel: () => void }>();
 function runDemoExport(
   total: number,
   outDir: string,
-  exportId: string
+  exportId: string,
+  makeZip = false
 ): Promise<{
   out_dir: string;
   planned_count: number;
@@ -193,6 +194,7 @@ function runDemoExport(
   failed_count: number;
   failures: [];
   notices: [];
+  zip_path: string | null;
   cancelled: boolean;
   duration_ms: number;
 }> {
@@ -213,6 +215,8 @@ function runDemoExport(
       clearInterval(interval);
       if (finishTimer !== null) clearTimeout(finishTimer);
       demoActiveExports.delete(exportId);
+      const cleanDir = outDir.replace(/[\\/]+$/, "");
+      const folderName = cleanDir.split(/[\\/]/).filter(Boolean).pop() || "export";
       resolve({
         out_dir: outDir,
         planned_count: planned,
@@ -220,6 +224,7 @@ function runDemoExport(
         failed_count: 0,
         failures: [],
         notices: [],
+        zip_path: !cancelled && makeZip && exportedCount > 0 ? `${cleanDir}\\${folderName}.zip` : null,
         cancelled,
         duration_ms: Math.round(performance.now() - startedAt),
       });
@@ -327,7 +332,7 @@ export async function runBatchExport(
 ): Promise<BatchExportResult> {
   if (!isTauri()) {
     const total = selectedIds.length * Math.max(1, preset.formats.length);
-    return runDemoExport(total, outDir, exportId);
+    return runDemoExport(total, outDir, exportId, preset.zip);
   }
   return invoke<BatchExportResult>("run_batch_export", {
     target,
@@ -351,7 +356,7 @@ export async function runSchedulesExport(
 ): Promise<ScheduleExportResult> {
   if (!isTauri()) {
     const total = selectedIds.length * Math.max(1, preset.schedule_formats.length);
-    const res = await runDemoExport(total, outDir, exportId);
+    const res = await runDemoExport(total, outDir, exportId, preset.zip);
     return {
       ...res,
       files: [],
@@ -427,15 +432,15 @@ export async function windowStartDragging(): Promise<void> {
 }
 
 export async function getAppVersion(): Promise<string> {
-  if (!isTauri()) return "0.1.2";
+  if (!isTauri()) return "0.1.3";
   return invoke<string>("get_app_version");
 }
 
 export async function checkUpdate(force: boolean): Promise<UpdateCheckStatus> {
   if (!isTauri()) {
     return {
-      current_version: "0.1.2",
-      latest_version: "0.1.2",
+      current_version: "0.1.3",
+      latest_version: "0.1.3",
       update_available: false,
       from_cache: false,
       revit_pending: [],
