@@ -4,6 +4,7 @@ import {
   CANCEL_GUARD_MS,
   chooseOnConflict,
   classifyExportOutcome,
+  classifyUpdateError,
   documentKey,
   getCancelButtonState,
   isDocumentChangedError,
@@ -336,4 +337,29 @@ test("chooseOnConflict: picks rename when no conflicts and supported, replace ot
     chooseOnConflict({ hasConflicts: true, canRename: true, userChoice: "cancel" }),
     "cancel"
   );
+});
+
+test("classifyUpdateError categorizes HTTP, curl, rate limit, checksum and 404 errors", () => {
+  assert.equal(
+    classifyUpdateError("HTTP request failed: curl: (22) The requested URL returned error: 504"),
+    "unavailable"
+  );
+  assert.equal(
+    classifyUpdateError("HTTP request failed: curl: (22) The requested URL returned error: 404"),
+    "no_release"
+  );
+  assert.equal(classifyUpdateError("No published releases found (404)"), "no_release");
+  assert.equal(
+    classifyUpdateError("HTTP request failed: curl: (22) The requested URL returned error: 403"),
+    "rate_limit"
+  );
+  assert.equal(
+    classifyUpdateError("HTTP request failed: curl: (28) Operation timed out after 15000 ms"),
+    "network"
+  );
+  assert.equal(
+    classifyUpdateError("CHECKSUM_MISMATCH: expected abc, got def"),
+    "checksum"
+  );
+  assert.equal(classifyUpdateError("Unexpected failure"), "unknown");
 });

@@ -201,3 +201,45 @@ export function resolveSelectionAfterRefresh(params: {
   }
   return preserved;
 }
+
+export type UpdateErrorKind =
+  | "no_release"
+  | "unavailable"
+  | "rate_limit"
+  | "network"
+  | "checksum"
+  | "unknown";
+
+export function classifyUpdateError(message: string): UpdateErrorKind {
+  const m = (message || "").toLowerCase();
+  if (!m.trim()) return "unknown";
+  if (m.includes("404") || m.includes("not found") || m.includes("no published releases")) {
+    return "no_release";
+  }
+  if (m.includes("checksum") || m.includes("sha-256") || m.includes("sha256")) {
+    return "checksum";
+  }
+  if (m.includes("403") || m.includes("429") || m.includes("rate limit")) {
+    return "rate_limit";
+  }
+  if (
+    /\b50[0234]\b/.test(m) ||
+    m.includes("gateway") ||
+    m.includes("service unavailable") ||
+    m.includes("bad gateway")
+  ) {
+    return "unavailable";
+  }
+  if (
+    /curl:\s*\((?:5|6|7|28|35|52|56)\)/.test(m) ||
+    m.includes("timed out") ||
+    m.includes("timeout") ||
+    m.includes("could not resolve") ||
+    m.includes("failed to connect") ||
+    m.includes("unable to connect") ||
+    m.includes("network")
+  ) {
+    return "network";
+  }
+  return "unknown";
+}

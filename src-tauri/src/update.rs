@@ -453,6 +453,102 @@ fn http_download_file(url: &str, dest: &Path, timeout_secs: u64) -> Result<(), S
     Ok(())
 }
 
+fn parse_tag_from_redirect_headers(headers: &str) -> Option<String> {
+    for line in headers.lines() {
+        let trimmed = line.trim();
+        let Some((name, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("location") {
+            continue;
+        }
+        let loc = value.trim();
+        let marker = "/releases/tag/";
+        if let Some(idx) = loc.find(marker) {
+            let after = &loc[idx + marker.len()..];
+            let tag = after
+                .split(['?', '#', '/'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !tag.is_empty() {
+                return Some(tag.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn release_info_from_tag(repo: &str, tag_name: String) -> ReleaseInfo {
+    let version = tag_name.trim_start_matches(['v', 'V']).to_string();
+    let release_url = format!("https://github.com/{}/releases/tag/{}", repo, tag_name);
+    let zip_url = format!(
+        "https://github.com/{}/releases/download/{}/bimplot-windows-x64.zip",
+        repo, tag_name
+    );
+    let sha_url = Some(format!(
+        "https://github.com/{}/releases/download/{}/bimplot-windows-x64.zip.sha256",
+        repo, tag_name
+    ));
+    ReleaseInfo {
+        version,
+        tag_name,
+        release_url,
+        zip_url,
+        sha_url,
+    }
+}
+
+fn fetch_latest_release_via_redirect(repo: &str) -> Result<ReleaseInfo, String> {
+    let url = format!("https://github.com/{}/releases/latest", repo);
+    let out = hidden_cmd("curl.exe")
+        .args([
+            "-sSI",
+            "--max-time",
+            "15",
+            "-H",
+            &format!("User-Agent: bimplot/{}", CURRENT_VERSION),
+            &url,
+        ])
+        .output();
+
+    if let Ok(o) = out {
+        if o.status.success() {
+            let headers = String::from_utf8_lossy(&o.stdout);
+            if let Some(tag) = parse_tag_from_redirect_headers(&headers) {
+                return Ok(release_info_from_tag(repo, tag));
+            }
+            if headers.to_ascii_lowercase().contains("location:") {
+                return Err("No published releases found (404)".to_string());
+            }
+        }
+    }
+
+    // PowerShell fallback for environments where curl.exe cannot traverse system proxy
+    let ps_cmd = format!(
+        "$ProgressPreference='SilentlyContinue'; $req=[System.Net.HttpWebRequest]::Create('{}'); $req.AllowAutoRedirect=$false; $req.Timeout=15000; $req.UserAgent='bimplot/{}'; $resp=$req.GetResponse(); try {{ Write-Output ('Location: ' + $resp.Headers['Location']) }} finally {{ $resp.Close() }}",
+        url.replace('\'', "''"),
+        CURRENT_VERSION
+    );
+    let ps = hidden_cmd("powershell.exe")
+        .args(["-NoProfile", "-Command", &ps_cmd])
+        .output()
+        .map_err(|e| format!("Failed resolving latest release redirect: {}", e))?;
+    if ps.status.success() {
+        let headers = String::from_utf8_lossy(&ps.stdout);
+        if let Some(tag) = parse_tag_from_redirect_headers(&headers) {
+            return Ok(release_info_from_tag(repo, tag));
+        }
+        return Err("No published releases found (404)".to_string());
+    }
+    let stderr = String::from_utf8_lossy(&ps.stderr).trim().to_string();
+    Err(if stderr.is_empty() {
+        format!("Failed resolving latest release for {}", repo)
+    } else {
+        stderr
+    })
+}
+
 fn fetch_release(repo: &str, explicit_version: Option<&str>) -> Result<ReleaseInfo, String> {
     let url = match explicit_version {
         Some(v) => {
@@ -466,7 +562,27 @@ fn fetch_release(repo: &str, explicit_version: Option<&str>) -> Result<ReleaseIn
         None => format!("https://api.github.com/repos/{}/releases/latest", repo),
     };
 
-    let body = http_get_text(&url, 15)?;
+    let body = match http_get_text(&url, 15) {
+        Ok(b) => b,
+        Err(api_err) => {
+            // Fall back to github.com/releases/latest redirect when api.github.com hits 504 or rate limits.
+            if explicit_version.is_none() {
+                if let Ok(rel) = fetch_latest_release_via_redirect(repo) {
+                    return Ok(rel);
+                }
+            } else if let Some(v) = explicit_version {
+                if !api_err.contains("404") {
+                    let tag = if v.trim().starts_with(['v', 'V']) {
+                        v.trim().to_string()
+                    } else {
+                        format!("v{}", v.trim())
+                    };
+                    return Ok(release_info_from_tag(repo, tag));
+                }
+            }
+            return Err(api_err);
+        }
+    };
     let v: Value =
         serde_json::from_str(&body).map_err(|e| format!("Invalid GitHub release JSON: {}", e))?;
 
@@ -856,6 +972,25 @@ mod tests {
         assert!(!is_newer_version("0.1.0", "0.1.0"));
         assert!(!is_newer_version("0.1.0-rc.1", "0.1.0"));
         assert!(is_newer_version("0.1.0", "0.1.0-rc.1"));
+    }
+
+    #[test]
+    fn parse_tag_from_redirect_headers_extracts_tag_and_rejects_empty_releases() {
+        let ok_headers = "HTTP/1.1 302 Found\r\nLocation: https://github.com/mytischi/bimplot/releases/tag/v0.1.3\r\n";
+        assert_eq!(
+            parse_tag_from_redirect_headers(ok_headers).as_deref(),
+            Some("v0.1.3")
+        );
+
+        let no_release = "HTTP/1.1 302 Found\r\nlocation: https://github.com/mytischi/bimplot/releases\r\n";
+        assert_eq!(parse_tag_from_redirect_headers(no_release), None);
+
+        let rel = release_info_from_tag("mytischi/bimplot", "v0.1.3".into());
+        assert_eq!(rel.version, "0.1.3");
+        assert_eq!(
+            rel.zip_url,
+            "https://github.com/mytischi/bimplot/releases/download/v0.1.3/bimplot-windows-x64.zip"
+        );
     }
 
     #[test]

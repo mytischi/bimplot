@@ -53,6 +53,7 @@ import {
   CANCEL_GUARD_MS,
   chooseOnConflict,
   classifyExportOutcome,
+  classifyUpdateError,
   documentKey,
   getCancelButtonState,
   isDocumentChangedError,
@@ -195,7 +196,7 @@ export default function App() {
   const exportActive = exportPhase === "checking" || exportPhase === "running";
 
   // Self-update state
-  const [appVersion, setAppVersion] = useState<string>("0.1.3");
+  const [appVersion, setAppVersion] = useState<string>("0.1.4");
   const [updatePhase, setUpdatePhase] = useState<
     "idle" | "checking" | "available" | "installing" | "restart"
   >("idle");
@@ -1043,6 +1044,25 @@ export default function App() {
     }
   };
 
+  const formatUpdateErrorNotice = (raw: string, action: "check" | "install"): NoticeState => {
+    const kind = classifyUpdateError(raw);
+    if (kind === "no_release") {
+      return { kind: "neutral", text: t(lang, "upd.no_release", { ver: appVersion }) };
+    }
+    const keyMap = {
+      unavailable: "upd.err_unavailable",
+      rate_limit: "upd.err_rate_limit",
+      network: "upd.err_network",
+      checksum: "upd.err_checksum",
+      unknown: action === "install" ? "upd.err_install" : "upd.err_generic",
+    } as const;
+    return {
+      kind: "err",
+      text: t(lang, keyMap[kind]),
+      notices: raw.trim() ? [raw.trim()] : undefined,
+    };
+  };
+
   const handleCheckUpdateManual = async () => {
     if (updatePhase === "checking" || updatePhase === "installing") return;
     setUpdatePhase("checking");
@@ -1053,18 +1073,18 @@ export default function App() {
         setUpdatePhase("available");
       } else if (st.error) {
         setUpdatePhase("idle");
-        const is404 = st.error.includes("404") || st.error.toLowerCase().includes("not found");
-        setNotice({
-          kind: is404 ? "ok" : "err",
-          text: is404 ? t(lang, "upd.no_release", { ver: appVersion }) : st.error,
-        });
+        setNotice(formatUpdateErrorNotice(st.error, "check"));
       } else {
         setUpdatePhase("idle");
-        setNotice({ kind: "ok", text: t(lang, "upd.up_to_date", { ver: st.current_version }) });
+        setNotice({
+          kind: "neutral",
+          text: t(lang, "upd.up_to_date", { ver: st.current_version }),
+        });
       }
     } catch (err) {
       setUpdatePhase("idle");
-      setNotice({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+      const raw = err instanceof Error ? err.message : String(err);
+      setNotice(formatUpdateErrorNotice(raw, "check"));
     }
   };
 
@@ -1076,7 +1096,10 @@ export default function App() {
       const res = await installUpdate(latestVersion);
       if (res.already_up_to_date) {
         setUpdatePhase("idle");
-        setNotice({ kind: "ok", text: t(lang, "upd.up_to_date", { ver: res.installed_version }) });
+        setNotice({
+          kind: "neutral",
+          text: t(lang, "upd.up_to_date", { ver: res.installed_version }),
+        });
       } else {
         setLatestVersion(res.installed_version);
         setUpdatePhase("restart");
@@ -1097,7 +1120,8 @@ export default function App() {
       }
     } catch (err) {
       setUpdatePhase("available");
-      setNotice({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+      const raw = err instanceof Error ? err.message : String(err);
+      setNotice(formatUpdateErrorNotice(raw, "install"));
     }
   };
 

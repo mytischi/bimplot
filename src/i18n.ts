@@ -167,15 +167,21 @@ const RU: Record<string, string> = {
 
   "upd.check_tip": "Проверить обновления",
   "upd.checking": "Проверка...",
-  "upd.up_to_date": "v{ver} · актуальная версия",
+  "upd.up_to_date": "Установлена актуальная версия v{ver}",
   "upd.available_tip": "Доступно обновление v{ver} — нажмите, чтобы установить",
   "upd.install_ver": "Обновить до v{ver}",
   "upd.updating": "Обновление...",
   "upd.restart": "Перезапустить",
   "upd.restart_tip": "Перезапустить bimplot на новой версии",
-  "upd.done": "Обновлено до v{ver} · нажмите «Перезапустить»",
-  "upd.done_revit_pending": "Обновлено до v{ver} · мост Revit ({years}) применится после перезапуска Revit",
-  "upd.no_release": "v{ver} · релизов пока нет",
+  "upd.done": "Обновлено до v{ver} — нажмите «Перезапустить»",
+  "upd.done_revit_pending": "Обновлено до v{ver} — мост Revit ({years}) применится после перезапуска Revit",
+  "upd.no_release": "Обновлений пока нет (v{ver})",
+  "upd.err_unavailable": "GitHub временно не отвечает — попробуйте позже",
+  "upd.err_rate_limit": "Превышен лимит запросов к GitHub — попробуйте через пару минут",
+  "upd.err_network": "Нет связи с GitHub — проверьте интернет и попробуйте снова",
+  "upd.err_checksum": "Файл обновления повреждён — ошибка проверки SHA-256",
+  "upd.err_generic": "Не удалось проверить обновления — попробуйте позже",
+  "upd.err_install": "Не удалось установить обновление — попробуйте позже",
 };
 
 const EN: Record<string, string> = {
@@ -345,15 +351,21 @@ const EN: Record<string, string> = {
 
   "upd.check_tip": "Check for updates",
   "upd.checking": "Checking...",
-  "upd.up_to_date": "v{ver} · up to date",
+  "upd.up_to_date": "Already up to date (v{ver})",
   "upd.available_tip": "Update v{ver} available — click to install",
   "upd.install_ver": "Update to v{ver}",
   "upd.updating": "Updating...",
   "upd.restart": "Restart",
   "upd.restart_tip": "Restart bimplot on the updated version",
-  "upd.done": "Updated to v{ver} · click Restart",
-  "upd.done_revit_pending": "Updated to v{ver} · Revit bridge ({years}) activates after Revit restart",
-  "upd.no_release": "v{ver} · no published releases yet",
+  "upd.done": "Updated to v{ver} — click Restart",
+  "upd.done_revit_pending": "Updated to v{ver} — Revit bridge ({years}) activates after Revit restart",
+  "upd.no_release": "No updates available yet (v{ver})",
+  "upd.err_unavailable": "GitHub is temporarily unavailable — try again later",
+  "upd.err_rate_limit": "GitHub rate limit reached — try again in a few minutes",
+  "upd.err_network": "Could not reach GitHub — check your internet connection",
+  "upd.err_checksum": "Update file failed SHA-256 verification",
+  "upd.err_generic": "Could not check for updates — try again later",
+  "upd.err_install": "Could not install update — try again later",
 };
 
 const DICTS: Record<Lang, Record<string, string>> = { ru: RU, en: EN };

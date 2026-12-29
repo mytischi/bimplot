@@ -432,15 +432,15 @@ export async function windowStartDragging(): Promise<void> {
 }
 
 export async function getAppVersion(): Promise<string> {
-  if (!isTauri()) return "0.1.3";
+  if (!isTauri()) return "0.1.4";
   return invoke<string>("get_app_version");
 }
 
 export async function checkUpdate(force: boolean): Promise<UpdateCheckStatus> {
   if (!isTauri()) {
     return {
-      current_version: "0.1.3",
-      latest_version: "0.1.3",
+      current_version: "0.1.4",
+      latest_version: "0.1.4",
       update_available: false,
       from_cache: false,
       revit_pending: [],
